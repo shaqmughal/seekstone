@@ -22,7 +22,7 @@ describe('syncDir (SHA-652)', () => {
     const log = { debug: (...args: unknown[]) => debug.push(args) } as unknown as Logger;
     setDirSyncLog(log);
     const deps = {
-      platform: 'darwin' as const,
+      platform: 'linux' as const,
       openSync: () => 7,
       fsyncSync: () => {
         throw fsError('EINVAL');

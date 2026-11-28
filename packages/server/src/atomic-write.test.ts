@@ -124,13 +124,13 @@ describe('atomicWrite folder fsync (SHA-652)', () => {
   }
 
   for (const platform of ['linux', 'darwin', 'win32'] as const) {
-    it(`fsyncs the note's folder read-only after the rename, except on win32: ${platform}`, async () => {
+    it(`fsyncs the note's folder read-only after the rename, on linux only: ${platform}`, async () => {
       const sub = await mkdtemp(join(dir, `dirsync-${platform}-`));
       const p = join(sub, 'note.md');
       const { events, renameFn, dirSync } = tracedDirSync(platform);
       await atomicWrite(p, 'new', { renameFn, dirSync });
       const synced = ['rename', `open ${sub} r`, `fsync ${FAKE_FD}`, `close ${FAKE_FD}`];
-      expect(events).toEqual(platform === 'win32' ? ['rename'] : synced);
+      expect(events).toEqual(platform === 'linux' ? synced : ['rename']);
       expect(await readFile(p, 'utf8')).toBe('new');
     });
   }

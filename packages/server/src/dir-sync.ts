@@ -30,15 +30,16 @@ export function setDirSyncEnabled(on: boolean): void {
 
 /**
  * fsync a folder, so a rename into it is as durable as a plain fsync makes
- * it (SHA-652; macOS may still hold it in the drive cache). Call it after
- * the rename. Skipped on Windows, where a folder can't be opened for fsync.
+ * it (SHA-652). Call it after the rename. Linux only: Windows can't open a
+ * folder for fsync, and on macOS it costs about 5 ms per write on APFS while
+ * plain fsync there doesn't flush the drive cache anyway.
  *
  * A failure (EINVAL on a file system that doesn't support it, say) is not
  * thrown: the rename already happened, so the write did too. It is logged
  * at debug, once per folder.
  */
 export function syncDir(dir: string, deps: DirSyncDeps = {}): void {
-  if (!enabled || (deps.platform ?? process.platform) === 'win32') return;
+  if (!enabled || (deps.platform ?? process.platform) !== 'linux') return;
   const close = deps.closeSync ?? closeSync;
   let fd: number | undefined;
   try {

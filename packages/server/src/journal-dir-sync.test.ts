@@ -78,10 +78,10 @@ const synced = () => ['rename', `open ${blobDir} r`, `fsync ${FAKE_FD}`, `close 
 describe('writeDurable folder fsync (SHA-652)', () => {
   for (const [platform, expected] of [
     ['linux', synced],
-    ['darwin', synced],
+    ['darwin', () => ['rename']],
     ['win32', () => ['rename']],
   ] as const) {
-    it(`fsyncs the blob folder read-only after the rename, except on win32: ${platform}`, async () => {
+    it(`fsyncs the blob folder read-only after the rename, on linux only: ${platform}`, async () => {
       setPlatform(platform);
       await journalOne('before');
       expect(trace.events).toEqual(expected());

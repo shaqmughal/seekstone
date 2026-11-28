@@ -125,18 +125,18 @@ atomic renames rather than temp-file writes; `move_note`'s link rewrites in
 referencing notes are each individually atomic. This is per-file crash-safety,
 not a multi-file transaction.)
 
-On Linux and macOS, the note's folder is fsynced after the rename too
-(SHA-652). A successful write then survives a power cut as far as a plain
-`fsync` guarantees, except a write into a folder not yet synced to its
-parent (such as one `create_note` just made) or a `move_note` or trash
-rename. On macOS that is weaker: plain `fsync` can leave data in the drive's
-volatile cache, and Node doesn't expose `F_FULLFSYNC`, so a power cut can
-still lose a recent write there. If the file system refuses the folder fsync
-(some return `EINVAL`), the write still succeeds, because the rename has
-already happened, and the server logs it once per folder at `debug`; there
-the old content can come back after a power cut. Windows is unchanged: Node
-can't open a folder for fsync, so after a power cut the note can hold its
-old content. On every platform, it's never torn.
+On Linux, the note's folder is fsynced after the rename too (SHA-652). A
+successful write then survives a power cut as far as a plain `fsync`
+guarantees, except a write into a folder not yet synced to its parent (such
+as one `create_note` just made) or a `move_note` or trash rename. If the
+folder fsync fails for any reason (some file systems return `EINVAL`), the
+write still succeeds, because the rename has already happened, and the
+server logs it once per folder at `debug`; there the old content can come
+back after a power cut. macOS and Windows don't fsync the folder, so there
+the note can hold its old content after a power cut. On Windows, Node can't
+open a folder for fsync. On macOS's APFS a folder fsync costs about 5 ms per
+write (a journaled write needs two), and plain `fsync` there doesn't flush
+the drive cache anyway. On every platform, it's never torn.
 
 Each write uses its own temp file next to the note, named
 `.<note>.<process tag><counter>.seekstone-tmp` and created exclusively. Two
@@ -148,7 +148,7 @@ the index walk never treats the `.seekstone-tmp` extension as a note.
 - Proven by: [`atomic-write.test.ts`](../packages/server/src/atomic-write.test.ts)
   (the open, write, sync, close, rename order; a failed sync keeps the old
   note; one exclusive temp file per call; the folder fsync after the rename on
-  Linux and macOS, none on Windows, and a failed folder fsync still
+  Linux only, and a failed folder fsync still
   succeeding) and every write-tool test asserting exact post-write bytes.
 
 ### 5. Creates never clobber
@@ -327,8 +327,8 @@ redoes it; the default target skips undo entries, so repeated undos walk
 backwards through history.
 
 Crash window: the blob **and** the manifest row are fsync'd before the vault
-write starts. On Linux and macOS the blob folder is fsynced after each blob
-rename (SHA-652; not on Windows; within plain `fsync`'s limits, §4), but not
+write starts. On Linux the blob folder is fsynced after each blob
+rename (SHA-652; not on macOS or Windows; within plain `fsync`'s limits, §4), but not
 the `history/` folders `Journal.open` makes or a new `manifest.jsonl`'s entry,
 so until those reach disk a power cut can keep a note and lose its undo history.
 A crash after the journal commit but before the vault write
@@ -412,8 +412,7 @@ agent itself can drive.
   [`journal-short-write.test.ts`](../packages/server/src/journal-short-write.test.ts)
   (short and failed manifest writes),
   [`journal-dir-sync.test.ts`](../packages/server/src/journal-dir-sync.test.ts)
-  (the blob folder fsync after the rename on Linux and macOS, none on
-  Windows, and a failed one still committing),
+  (the blob folder fsync after the rename on Linux only, and a failed one still committing),
   [`journal-blobs.test.ts`](../packages/server/src/journal-blobs.test.ts)
   (a damaged pre-image is rewritten, and the byte cap counts real sizes even
   after a repair in another process whose row was rolled back, or damage

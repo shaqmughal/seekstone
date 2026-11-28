@@ -17,11 +17,10 @@ export interface AtomicWriteDeps {
  * disk before the rename can be, so a crash or power loss leaves the old
  * content or the new content, never an empty or partial note (SHA-561).
  *
- * The folder fsync (`syncDir`, SHA-652) makes the rename as durable as a
- * plain fsync on Linux and macOS (weaker on macOS, where fsync can leave data
- * in the drive cache). If it fails, the write still succeeds, logged at debug,
- * and a power cut may bring the old content back. Windows doesn't fsync the
- * folder, as before, so after a power cut the note may hold its old content.
+ * On Linux the folder fsync (`syncDir`, SHA-652) makes the rename as durable
+ * as a plain fsync. If it fails, the write still succeeds, logged at debug,
+ * and a power cut may bring the old content back. macOS and Windows don't
+ * fsync the folder, so after a power cut the note may hold its old content.
  *
  * Every call gets its own temp file (`tempPathFor`), opened with `wx` so it
  * can only be a file this call created. Cleanup after a failure only ever
