@@ -37,6 +37,19 @@ describe('mermaidBlocks', () => {
     expect(mermaidBlocks(text)).toEqual({ blocks: [], unclosed: [] });
   });
 
+  it('finds diagrams in block quotes, and reports their opening line', () => {
+    const text = doc('text', '', '> ```mermaid', '> flowchart TD', '>     a --> b', '> ```');
+    expect(mermaidBlocks(text)).toEqual({
+      blocks: [{ line: 3, source: 'flowchart TD\n    a --> b' }],
+      unclosed: [],
+    });
+  });
+
+  it('does not let indented code that looks like a fence swallow the next diagram', () => {
+    const text = doc('text', '', '    ```text', '', good);
+    expect(mermaidBlocks(text).blocks).toEqual([{ line: 5, source: 'flowchart TD\n    a --> b' }]);
+  });
+
   it('reports a mermaid block that is never closed', () => {
     expect(mermaidBlocks(doc('', '```mermaid', 'flowchart TD'))).toEqual({
       blocks: [],
@@ -89,10 +102,13 @@ describe('checkDocs', () => {
 });
 
 describe('check-mermaid CLI', () => {
-  it("passes the repo's own diagrams", () => {
+  // A second Node process loading mermaid and jsdom took 5.6 s on the macOS
+  // runner, past vitest's 5 s default.
+  it("passes the repo's own diagrams", { timeout: 60_000 }, () => {
     const out = execFileSync(process.execPath, ['scripts/check-mermaid.mjs'], {
       cwd: root,
       encoding: 'utf8',
+      timeout: 45_000,
     });
     expect(out).toMatch(/check-mermaid: \d+ diagram\(s\) parse/);
   });

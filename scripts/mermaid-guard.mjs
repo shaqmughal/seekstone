@@ -6,6 +6,7 @@
 // well formed, not that it is accurate or lays out well.
 
 import { JSDOM } from 'jsdom';
+import MarkdownIt from 'markdown-it';
 
 // The parser sanitizes labels with DOMPurify, which binds to `window` when it
 // is first imported. So set up a DOM, then import mermaid.
@@ -14,9 +15,21 @@ globalThis.window = window;
 globalThis.document = window.document;
 const { default: mermaid } = await import('mermaid');
 
-// Opening fence: three or more backticks or tildes, then the info string. A
-// backtick fence's info string cannot hold a backtick (that is inline code).
-const OPEN = /^(\s*)(`{3,}(?=[^`]*$)|~{3,})\s*(\S*)/;
+// A real CommonMark parser finds the fences, so block quotes, lists and
+// indented code are read the way GitHub reads them. `html` matches GitHub too:
+// a fence swallowed by a raw HTML block doesn't render as a diagram.
+const markdown = new MarkdownIt({ html: true });
+
+/** Whether a fence token ends on a closing fence, not at the end of its container. */
+function isClosed(token, lines) {
+  const [start, end] = token.map;
+  const last = lines[end - 1].replace(/^[\s>]*/, '').trimEnd();
+  return (
+    end - 1 > start &&
+    last.length >= token.markup.length &&
+    last === token.markup[0].repeat(last.length)
+  );
+}
 
 /**
  * Find the mermaid blocks in one Markdown file.
@@ -24,28 +37,17 @@ const OPEN = /^(\s*)(`{3,}(?=[^`]*$)|~{3,})\s*(\S*)/;
  * 1-indexed and point at the opening fence.
  */
 export function mermaidBlocks(text) {
+  const lines = text.split(/\r?\n/);
+  // A final newline is not a line of its own.
+  if (lines.at(-1) === '') lines.pop();
   const blocks = [];
   const unclosed = [];
-  let open;
-  for (const [i, line] of text.split(/\r?\n/).entries()) {
-    if (open === undefined) {
-      const m = OPEN.exec(line);
-      if (m) {
-        const [, indent, fence, lang] = m;
-        open = { line: i + 1, indent: indent.length, fence, lang, body: [] };
-      }
-      continue;
-    }
-    const close = line.trim();
-    if (close.startsWith(open.fence) && close === open.fence[0].repeat(close.length)) {
-      if (open.lang === 'mermaid') blocks.push({ line: open.line, source: open.body.join('\n') });
-      open = undefined;
-      continue;
-    }
-    const indent = line.length - line.trimStart().length;
-    open.body.push(line.slice(Math.min(indent, open.indent)));
+  for (const token of markdown.parse(lines.join('\n'), {})) {
+    if (token.type !== 'fence' || token.info.trim().split(/\s+/)[0] !== 'mermaid') continue;
+    const line = token.map[0] + 1;
+    if (isClosed(token, lines)) blocks.push({ line, source: token.content.replace(/\n$/, '') });
+    else unclosed.push(line);
   }
-  if (open?.lang === 'mermaid') unclosed.push(open.line);
   return { blocks, unclosed };
 }
 

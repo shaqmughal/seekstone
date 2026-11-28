@@ -256,7 +256,10 @@ primitives:
   dispatch itself only enforces read-only mode);
 - path containment (`vault-path.ts`) and the symlink check (`symlinks.ts`
   `crossesLink`: no path that crosses a symlink below the vault root is read,
-  written or indexed);
+  written or indexed. The one exception is Obsidian's two settings files that
+  periodic notes read, `.obsidian/daily-notes.json` and the periodic-notes
+  plugin's `data.json`: they may be links, and only a regular file of at most
+  1 MB is read. See [`WRITE-SAFETY.md`](WRITE-SAFETY.md) for the full rule);
 - optional compare-and-swap via `prevHash` on every write tool except
   `undo_write`, moves and deletes included (`create_note` only with
   `overwrite: true`), with results returning a `contentHash`
@@ -265,7 +268,9 @@ primitives:
   the pre-image of each file it will touch before the first vault byte changes
   (`journalWrite` for single-file tools; `ctx.journal.begin()` for multi-file
   ones, which compute every rewrite first and journal them under one `seq`), so
-  `undo_write` can restore every file of the operation byte-for-byte;
+  `undo_write` can restore every file of the operation byte-for-byte. The
+  journal records the note, not the copy a recoverable `delete_note` puts in
+  `.trash/`, so undoing that delete brings the note back and leaves the copy;
 - a crash-safe file write (`atomic-write.ts`): temp file, fsync, rename, and on
   Linux an fsync of the folder (`dir-sync.ts`).
 
