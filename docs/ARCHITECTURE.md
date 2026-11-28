@@ -5,7 +5,8 @@ how a request flows end-to-end, and how the measurement harness mirrors the
 server's surface to produce the benchmark numbers.
 
 > **Scope.** This is a snapshot of the code as it stands. The diagrams below are
-> verified against `packages/*/src`. When you add a layer, a tool, or an adapter,
+> checked against `packages/*/src`, and CI parses every one of them
+> (`scripts/check-mermaid.mjs`). When you add a layer, a tool, or an adapter,
 > update the matching diagram here — same "guard against drift" discipline the
 > repo already applies to `server.json` and `docs/REGISTRIES.md`.
 
@@ -26,7 +27,7 @@ flowchart TD
 
     server -->|"devDep, bundled in via tsup noExternal"| core
     harness -->|"dependency"| core
-    harness -.->|"relative import of server/src<br/>(seekstone adapter + retrieval eval's<br/>lexical/shipped conditions)"| server
+    harness -.->|"relative import of server/src<br/>(seekstone adapter + retrieval eval's<br/>lexical/shipped/expand code)"| server
 
     classDef product fill:#1f6feb,stroke:#0b3d91,color:#fff;
     classDef dev fill:#6e7681,stroke:#30363d,color:#fff;
@@ -73,6 +74,8 @@ fresh; every tool reads from it.
 flowchart TD
     subgraph boot["① Bootstrap / entry — index.ts"]
         cliargs["cli-args.ts<br/>version · help · init · init-help<br/>fetch-model intents"]
+        envts["env.ts<br/>drop unfilled .mcpb placeholders<br/>warn on unknown on/off values"]
+        scopew["scope-warnings.ts<br/>read-scope sanity warnings (not awaited)"]
         init["init.ts<br/>setup wizard"]
         fetchm["semantic/fetch-model.ts<br/>pinned sha256 model download<br/>(CLI-only; exits before serving)"]
         guards["process-guards.ts"]
@@ -86,26 +89,26 @@ flowchart TD
 
     subgraph idx["② Index layer — index/"]
         build["build.ts<br/>buildIndex(vaultRoot)"]
-        doc["doc.ts · excerpt.ts · resolve.ts<br/>backlinks.ts · generation.ts · types.ts"]
+        doc["doc.ts · excerpt.ts · resolve.ts · tags.ts<br/>backlinks.ts · generation.ts · types.ts"]
     end
 
-    ctx["③ ServerContext (context.ts)<br/>vaultRoot · index (MiniSearch)<br/>notes Map · generation · backlinks Map · attachments · policy · journal? · audit? · semantic?"]
+    ctx["③ ServerContext (context.ts)<br/>vaultRoot · index (MiniSearch)<br/>notes Map · generation · backlinks Map · attachments · parkedPaths? · policy<br/>journal? · historyOffReason? · audit? · semantic?"]
 
     watch["④ Watcher — watcher.ts<br/>chokidar → incremental re-index<br/>(SEEKSTONE_WATCH_POLL=1 to stat-poll,<br/>SEEKSTONE_WATCH_POLL_INTERVAL ms, default 10s)"]
 
     sem["④b Semantic index — semantic/ (opt-in, SEEKSTONE_SEMANTIC=1)<br/>state.ts lifecycle (background build · debounced re-embeds)<br/>store.ts per-note chunk vectors · route.ts hybrid routing<br/>rerank.ts MaxSim rerank<br/>config.ts (SEEKSTONE_SEMANTIC_MODEL · SEEKSTONE_SEMANTIC_WEIGHTS · SEEKSTONE_MODEL_PATH · SEEKSTONE_CACHE_DIR) · excerpt.ts"]
-    embcache[("Embedding cache<br/>~/.cache/seekstone (or SEEKSTONE_CACHE_DIR)<br/>vectors + chunk spans, keyed by (path, contentHash)<br/>one cache file per model id + dim")]
+    embcache[("Embedding cache<br/>~/.cache/seekstone (or SEEKSTONE_CACHE_DIR)<br/>vectors + chunk spans, keyed by (path, contentHash)<br/>a .bin + .json pair per embedder id")]
 
     subgraph disp["⑤ Dispatch — dispatch.ts"]
         dispatcher["dispatch(): timing · logging · errors<br/>read-only gate (WRITE_TOOLS)<br/>HANDLED_TOOLS (26) → run() switch"]
     end
 
     subgraph tools["Tools layer — tools/ (26)"]
-        reads["READ-ONLY<br/>search · query_notes · context_pack<br/>read_note · read_notes · list_notes · list_tags · list_tasks<br/>vault_stats · outline_note · get_backlinks · get_links · resolve_note<br/>get_periodic_note · list_writes"]
+        reads["READ-ONLY<br/>search · query_notes · context_pack<br/>read_note · read_notes · list_notes · list_tags · list_tasks<br/>vault_stats · outline_note · get_backlinks · get_links · resolve_note<br/>get_periodic_note (can create) · list_writes"]
         writes["WRITES (filesystem-direct)<br/>create_note · delete_note · move_note<br/>rename_heading · append_note · patch_note<br/>patch_frontmatter · replace_in_note<br/>append_periodic_note · update_task · undo_write"]
     end
 
-    prims["Write primitives (shared by every write tool)<br/>vault-path.ts resolveVaultPath · policy.ts assertWritable<br/>atomic-write.ts (temp-file+rename) · content-hash.ts (CAS)<br/>journal.ts journalWrite / begin() (pre-images before the first byte changes)<br/>tools/rewrite_links.ts (link-aware moves)"]
+    prims["Write primitives (shared by every write tool)<br/>policy.ts assertWritable · vault-path.ts resolveVaultPath<br/>symlinks.ts crossesLink · content-hash.ts (CAS)<br/>atomic-write.ts (temp file, fsync, rename) · dir-sync.ts (folder fsync, Linux)<br/>journal.ts journalWrite / begin() (pre-images before the first byte changes)<br/>tools/rewrite_links.ts (link-aware moves)"]
 
     vault[("Obsidian vault<br/>(filesystem)")]
     core2["@seekstone/core<br/>frontmatter · extract · outline · tasks · walk · embed"]
@@ -116,7 +119,7 @@ flowchart TD
     ctx --> watch
     watch -. maintains .-> ctx
     boot --> sem
-    sem -. serves ctx.semantic .-> ctx
+    sem -. "serves ctx.semantic" .-> ctx
     watch -. noteChanged/noteRemoved .-> sem
     reads -. "mode: semantic / hybrid" .-> sem
     sem -. persists .-> embcache
@@ -126,6 +129,8 @@ flowchart TD
     dispatcher --> writes
     reads --> ctx
     writes --> prims
+    writes -. "update the index" .-> ctx
+    reads -. "get_periodic_note createIfMissing" .-> prims
     prims --> vault
     writes -. uses .-> core2
     reads -. read body .-> vault
@@ -136,37 +141,46 @@ flowchart TD
 **Layer responsibilities**
 
 1. **Bootstrap (`index.ts`)** — the executable entry. Handles `version` / `help`
-   / `init` / `fetch-model` CLI intents (which print and exit before any server
-   starts), then for an MCP session: installs process guards first (a stray
-   unhandled rejection must not kill a long-lived stdio session), requires
-   `SEEKSTONE_VAULT`, parses the write policy (`policy.ts` —
-   `SEEKSTONE_READ_ONLY`, `SEEKSTONE_READ_PATHS`, `SEEKSTONE_WRITE_PATHS`),
-   builds the index (walking only the read scope, so hidden files are never
-   read or indexed),
-   constructs the `ServerContext`, opens the write journal (`journal.ts` —
-   `SEEKSTONE_HISTORY`, `SEEKSTONE_HISTORY_MAX_SIZE`,
-   `SEEKSTONE_HISTORY_MAX_ENTRIES`; skipped in read-only mode or when
-   disabled), opens the audit log when `SEEKSTONE_AUDIT_FILE` is set
-   (`audit.ts` — `SEEKSTONE_AUDIT_MAX_SIZE`; an unwritable path is a hard boot
-   failure), optionally starts the semantic index
-   (`SEEKSTONE_SEMANTIC=1` — a missing/broken model is a **hard boot failure**
-   with an actionable message, since the user opted in explicitly), resolves
-   the optional `instructions` string (`instructions.ts` — `SEEKSTONE_INSTRUCTIONS`
-   names a file, read once, trimmed, capped at 16 KB; a relative path resolves
-   against the vault root; missing/unreadable/empty means no instructions, never
-   a boot failure), starts the
-   watcher, and wires the `@modelcontextprotocol/sdk` `Server` to a
-   `StdioServerTransport` with `ListTools` + `CallTool` handlers. `ListTools`
-   answers from `tool-list.ts` (`visibleTools(policy)` — in read-only mode the
-   11 write tools are unregistered entirely, not just rejected; `list_writes`
-   is a read tool and stays).
+   / `init` / `fetch-model` CLI intents, which print and exit before any server
+   starts. For an MCP session it then, in order:
+   - cleans the environment (`env.ts`: drops unfilled `.mcpb` placeholders and
+     warns on unrecognized on/off values), creates the logger and installs the
+     process guards (a stray unhandled rejection must not kill a long-lived
+     stdio session);
+   - requires `SEEKSTONE_VAULT` and parses the write policy (`policy.ts`:
+     `SEEKSTONE_READ_ONLY`, `SEEKSTONE_READ_PATHS`, `SEEKSTONE_WRITE_PATHS`);
+   - builds the index, walking only the read scope, so hidden files are never
+     read or indexed, and constructs the `ServerContext`;
+   - opens the write journal (`journal.ts`: `SEEKSTONE_HISTORY`,
+     `SEEKSTONE_HISTORY_MAX_SIZE`, `SEEKSTONE_HISTORY_MAX_ENTRIES`). It is
+     skipped in read-only mode or when disabled. If the history path crosses a
+     symlink, history is off for the session, an error is logged and write
+     results say so;
+   - opens the audit log when `SEEKSTONE_AUDIT_FILE` is set (`audit.ts`,
+     `SEEKSTONE_AUDIT_MAX_SIZE`). An unwritable path is a hard boot failure;
+   - optionally starts the semantic index (`SEEKSTONE_SEMANTIC=1`). A missing or
+     broken model is a **hard boot failure** with an actionable message, since
+     the user opted in explicitly;
+   - starts the watcher, then logs read-scope warnings without waiting for them
+     (`scope-warnings.ts`);
+   - resolves the optional `instructions` string (`instructions.ts`:
+     `SEEKSTONE_INSTRUCTIONS` names a file, read once, trimmed, capped at 16 KB;
+     a relative path resolves against the vault root; a missing, unreadable or
+     empty file means no instructions, never a boot failure);
+   - wires the `@modelcontextprotocol/sdk` `Server` to a `StdioServerTransport`
+     with `ListTools` and `CallTool` handlers.
+
+   `ListTools` answers from `tool-list.ts` (`visibleTools(policy)`). In read-only
+   mode the 11 write tools are unregistered entirely, not just rejected;
+   `list_writes` is a read tool and stays.
 2. **Index layer (`index/`)** — `buildIndex(vaultRoot)` walks the vault, parses
    each note, and returns a `MiniSearch` full-text index, a `notes` map
    (path → `IndexedNote`), a `backlinks` reverse-link map, and an
    `attachments` index of the non-note files (so `get_links` can resolve
    `![[diagram.png]]`). This is the in-memory model every read tool queries.
 3. **`ServerContext` (`context.ts`)** — the single shared state bag:
-   `{ vaultRoot, index, notes, generation, backlinks, attachments, policy, semantic? }`. No globals;
+   `{ vaultRoot, index, notes, generation, backlinks, attachments, parkedPaths?,
+   policy, semantic?, journal?, historyOffReason?, audit? }`. No globals;
    it's threaded into every tool call. `generation` starts at 0 after the boot
    build and goes up by one whenever `notes`, a cached note's fields, or
    `backlinks` change. Only the helpers in `index/doc.ts` (`upsertDoc`,
@@ -183,7 +197,8 @@ flowchart TD
    updates `index` / `notes` / `backlinks` / `attachments` so the in-memory model never goes
    stale during a session; when semantic search is enabled it also pokes the
    semantic index's debounced re-embed queue.
-   4b. **Semantic index (`semantic/`, opt-in)** — a local Model2Vec embedder
+
+   **4b. Semantic index (`semantic/`, opt-in)** — a local Model2Vec embedder
    (`@seekstone/core/embed`; model fetched out-of-band by `seekstone
    fetch-model` into `<cache>/models/<model id>` — `potion-base-8M` by
    default, or the opt-in `potion-retrieval-32M` via `fetch-model --model` +
@@ -228,26 +243,50 @@ flowchart TD
    `HANDLED_TOOLS` is the 26-name source of truth, kept
    in sync with the `ListTools` schemas in `tool-list.ts`.
 
-The **tools** themselves are thin: read tools answer from `ServerContext`
-(and read note bodies straight off disk when needed — semantic hits never do;
-their excerpts slice the in-memory body); write tools mutate the vault
-filesystem through a shared set of write primitives — path containment
-(`vault-path.ts`), the symlink check (`symlinks.ts` `crossesLink`: no path
-that crosses a symlink below the vault root is read, written or indexed), the per-handler `assertWritable` policy check
-(`policy.ts`; dispatch itself only enforces read-only mode), optional
-compare-and-swap via `prevHash` on every write tool except `undo_write`,
-moves and deletes included (`create_note` only with `overwrite: true`), with mutating results returning a
-`contentHash` (`content-hash.ts`), a crash-safe temp-file+rename write
-(`atomic-write.ts`), and the write journal (`journal.ts`): before the first
-vault byte changes, every write tool stores the pre-image of each file it will
-touch (`journalWrite` for single-file tools; `ctx.journal.begin()` for
-multi-file ones, which compute every rewrite first and journal them under one
-`seq`), so `undo_write` can restore every file of the operation byte-for-byte; and, when `SEEKSTONE_AUDIT_FILE` is set, the dispatcher — the single choke point every write call passes through — appends one JSONL audit record per call (ok or refused) from the tool's `audit` detail plus the journal's hash pair (`audit.ts`) —
-using `@seekstone/core` to preserve frontmatter byte-for-byte. `delete_note` moves
-notes to the vault's `.trash/` folder rather than unlinking (unless
-`permanent: true`), and `move_note` and `rename_heading` rewrite inbound
-references via `tools/rewrite_links.ts` (link targets on moves, `#heading`
-fragments on renames).
+The **tools** themselves are thin. Read tools answer from `ServerContext`.
+`search` builds its excerpts from the in-memory note bodies in every mode;
+`read_note`, `read_notes` and `outline_note` read the note from disk.
+`get_periodic_note` is a read tool with one write path: `createIfMissing: true`
+creates the note (read-only mode turns the option off).
+
+Write tools change the vault filesystem through a shared set of write
+primitives:
+
+- the policy check (`policy.ts` `assertWritable`, called by each tool;
+  dispatch itself only enforces read-only mode);
+- path containment (`vault-path.ts`) and the symlink check (`symlinks.ts`
+  `crossesLink`: no path that crosses a symlink below the vault root is read,
+  written or indexed. The one exception is Obsidian's two settings files that
+  periodic notes read, `.obsidian/daily-notes.json` and the periodic-notes
+  plugin's `data.json`: they may be links, and only a regular file of at most
+  1 MB is read. See [`WRITE-SAFETY.md`](WRITE-SAFETY.md) for the full rule);
+- optional compare-and-swap via `prevHash` on every write tool except
+  `undo_write`, moves and deletes included (`create_note` only with
+  `overwrite: true`), with results returning a `contentHash`
+  (`content-hash.ts`);
+- the write journal (`journal.ts`). When history is on, every write tool stores
+  the pre-image of each file it will touch before the first vault byte changes
+  (`journalWrite` for single-file tools; `ctx.journal.begin()` for multi-file
+  ones, which compute every rewrite first and journal them under one `seq`), so
+  `undo_write` can restore every file of the operation byte-for-byte. The
+  journal records the note, not the copy a recoverable `delete_note` puts in
+  `.trash/`, so undoing that delete brings the note back and leaves the copy;
+- a crash-safe file write (`atomic-write.ts`): temp file, fsync, rename, and on
+  Linux an fsync of the folder (`dir-sync.ts`).
+
+Tools that edit an existing note parse it with `@seekstone/core` so the
+frontmatter they don't change stays byte-for-byte. After writing, each tool
+updates the in-memory index itself rather than waiting for the watcher.
+
+When `SEEKSTONE_AUDIT_FILE` is set, the dispatcher (the one point every write
+call passes through) appends one JSONL audit record per write call, ok or
+refused, from the tool's `audit` detail plus the journal's hash pair
+(`audit.ts`).
+
+`delete_note` moves notes to the vault's `.trash/` folder rather than unlinking
+(unless `permanent: true`). `move_note` and `rename_heading` rewrite inbound
+references: link targets on moves (`tools/rewrite_links.ts`) and `#heading`
+fragments on renames.
 
 ---
 
@@ -264,27 +303,36 @@ sequenceDiagram
     participant Sem as Semantic index<br/>(embedder · chunk vectors, opt-in)
     participant FS as Vault (filesystem)
 
-    Note over SDK,Ctx: Boot once — buildIndex(vaultRoot) populates ServerContext.<br/>With SEEKSTONE_SEMANTIC=1 the semantic index builds in the BACKGROUND<br/>(warm cache loads in ms; queries during the build get a progress error).<br/>Watcher keeps both fresh thereafter.
+    Note over SDK,Ctx: Boot once. buildIndex(vaultRoot) populates ServerContext.<br/>With SEEKSTONE_SEMANTIC=1 the semantic index builds in the background<br/>(a warm cache loads in ms, queries during the build get a progress error).<br/>The watcher keeps both fresh thereafter.
 
     Client->>SDK: CallToolRequest { name, args }
     SDK->>D: dispatch(ctx, name, args, log)
     D->>D: start timer · safe-meta log
-    D->>T: run() switch → tool(ctx, args)
-    alt read tool (search, read_note, …)
-        T->>Ctx: query index / notes / backlinks
-        T-->>FS: read note body (only if needed)
-        opt search mode: semantic / hybrid
-            T->>Sem: embedQuery → topNotes (cosine scan)<br/>excerpt = matching chunk's span
-            Note right of Sem: not enabled / still building →<br/>structured semantic_unavailable /<br/>semantic_building error
+    alt write tool and SEEKSTONE_READ_ONLY
+        D->>D: append audit record (policy_denied), if auditing
+        D-->>SDK: { isError: true }
+    else call allowed
+        D->>T: run() switch → zod parse → tool(ctx, input)
+        alt read tool (search, read_note, …)
+            T->>Ctx: query index / notes / backlinks
+            T-->>FS: read the note (read_note, read_notes, outline_note)
+            opt search mode: semantic / hybrid
+                T->>Sem: embedQuery → topNotes (cosine scan) → rerank
+                Note right of Sem: not enabled or still building →<br/>semantic_unavailable or<br/>semantic_building error
+            end
+        else write tool (append_note, patch_note, …)
+            T->>T: assertWritable → resolveVaultPath
+            T->>FS: read the current note
+            T->>T: prevHash CAS check (if given)
+            T->>FS: journal the pre-image (if history is on)
+            T->>FS: change the vault (atomic write or rename)
+            T->>Ctx: update the in-memory index
         end
-    else write tool (append_note, patch_note, …)
-        D->>D: policy gate (read-only → reject)
-        T->>T: resolveVaultPath · assertWritable<br/>prevHash CAS check (if given)
-        T->>FS: atomic temp-file + rename<br/>(frontmatter preserved)
+        T-->>D: ToolResult { content }
+        D->>D: log tool ok { durationMs, resultBytes }
+        D->>D: write tools: append audit record, if auditing
+        D-->>SDK: ToolResult
     end
-    T-->>D: ToolResult { content }
-    D->>D: log tool ok { durationMs, resultBytes }
-    D-->>SDK: ToolResult
     SDK-->>Client: CallToolResult
 ```
 
@@ -295,23 +343,24 @@ than throwing — the session stays alive. Typed failures arrive as JSON in the
 error text: `hash_conflict` (stale `prevHash`), `undo_conflict` (file changed
 since the journaled write), `entry_evicted`, `semantic_unavailable`
 (semantic mode requested but not enabled), `semantic_building`
-(index still embedding; includes done/total progress).
+(index still embedding; includes done/total progress) and `audit_failed`
+(the audit record could not be written).
 
 ---
 
 ## 4. Harness — measurement architecture
 
-The harness is five modules behind one CLI. Profiler, bench, and safety all
-speak the same `Backend` contract — the same `search / read / write / list`
-surface the server exposes. That symmetry is deliberate: it lets every
-competing Obsidian-MCP approach be measured against seekstone on equal
-footing, with **payload bytes captured at the boundary** as the headline
-"context tax" metric. The fourth module, the **retrieval eval**, deliberately
-bypasses `Backend` and calls server internals directly — it measures ranking
-quality (hit@5 / MRR@10 against a committed golden query set), not payload.
-The fifth, **schema-tax**, skips `Backend` as well: it talks to the built
-server over MCP stdio and measures the tool list a client loads at session
-start.
+The harness measures five things behind one CLI: the vault profile, speed and
+payload (bench), write safety, retrieval quality and schema tax. The same CLI
+builds the fixtures they run on. Bench and safety drive every server through one
+`Backend` contract, a small `search / read / write / list` core plus optional
+methods. That lets each competing Obsidian-MCP approach be measured against
+seekstone on equal footing, with **payload bytes captured at the boundary** as
+the headline "context tax" metric. The other three don't use it: the
+**profiler** only walks the vault, the **retrieval eval** calls server internals
+directly (it measures ranking quality, hit@5 and MRR@10 against a committed
+golden query set), and **schema-tax** talks to the built server over MCP stdio
+and measures the tool list a client loads at session start.
 
 ```mermaid
 flowchart TD
@@ -328,21 +377,26 @@ flowchart TD
         mcp["mcpvault · mcp-obsidian · obsidian-mcp<br/>obsidian-mcp-pro · obsidian-mcp-rs · obsidian-tc<br/>obsidian-mcp-server<br/>(MCP-over-stdio via McpSubprocess)"]
     end
 
-    subgraph modules["Four measurement modules"]
+    subgraph modules["Measurement modules"]
         profiler["profiler/<br/>walk · aggregate → VaultStats"]
         bench["bench/<br/>runN cold/warm → BenchmarkSummary<br/>scenarios (tokens-per-task) → ScenarioSummary<br/>report · compare · scaling · timer"]
-        safety["safety/<br/>copyVault → runSafety ops → SafetySummary<br/>byte ops: identity · body-append · fm-edit<br/>patch-note · replace-in-note<br/>behavioral ops: recoverable-delete<br/>create-no-clobber · cas-conflict (write · move · delete)<br/>undo-roundtrip · task-toggle"]
-        retrieval["retrieval/<br/>golden set → lexical · semantic · hybrid conditions<br/>hit@5 · MRR@10 per subset · warm latency<br/>pre-registered ship gate · --experiments · --shipped"]
+        safety["safety/<br/>copyVault → runSafety ops → SafetySummary<br/>byte ops: identity · body-append · fm-edit<br/>patch-note · replace-in-note<br/>behavioral ops: recoverable-delete<br/>create-no-clobber · cas-conflict (write · move · delete)<br/>undo-roundtrip · task-toggle<br/>+ read-scope no-leak check"]
+        retrieval["retrieval/<br/>golden set → lexical · semantic · hybrid conditions<br/>hit@5 · MRR@10 per subset · warm latency<br/>two pre-registered gates · --experiments · --shipped"]
+        schematax["schema-tax/<br/>served tool list → bytes and tokens per tool"]
     end
 
     fixtures["fixtures/<br/>EB1911 corpus → 10k-note synthetic vault<br/>generate · prng · tags · parse-volume · corpus<br/>(Gutenberg + immutable mirror release, SHA-464)<br/>models.ts → pinned Model2Vec downloads (gitignored)"]
     queries["queries/ — committed methodology artifacts<br/>default · tasks · vault-1k/5k · golden.json (150 queries, dev/holdout split)"]
     reports["reports & committed baselines<br/>*.json + *.md"]
+    vaultfx[("fixtures/vault<br/>generated benchmark vault")]
+    srv["packages/server<br/>src (imported) and dist (booted)"]
 
     cli --> profiler
     cli --> bench
     cli --> safety
     cli --> retrieval
+    cli --> schematax
+    cli --> fixtures
     cli --> backend
     backend --> inproc
     backend --> extern
@@ -352,18 +406,21 @@ flowchart TD
     safety --> reports
     profiler --> reports
     retrieval --> reports
-    fixtures -. generates .-> profiler
+    fixtures -. generates .-> vaultfx
+    schematax --> reports
     fixtures -. models .-> retrieval
     queries -. methodology .-> bench
     queries -. golden set .-> retrieval
-    retrieval -. "imports search + Semantic<br/>(--shipped condition)" .-> seek
-    seek -. imports .-> bench
+    retrieval -. "imports server/src" .-> srv
+    seek -. "imports server/src" .-> srv
+    schematax -. "boots the built server over stdio" .-> srv
+    safety -. "read-scope boots the built server" .-> srv
 ```
 
 - **`Backend` contract** (`bench/backend.ts`) — a tiny required core:
   `search`, `read`, `write`, `list`, plus optional extended tools
   (`listTags`, `listTasks`, `contextPack`, `readMany`, `outline`, `getBacklinks`,
-  `getLinks`, `getPeriodicNote`, `searchStream`, `close`) and optional
+  `getLinks`, `getPeriodicNote`, `vaultStats`, `searchStream`, `close`) and optional
   write-safety methods (`deleteNote`, `createNote`, `readWithHash`, `casWrite`,
   `casMove`, `casDelete`, `undoLastWrite`, `updateTask` — declaring one claims
   the guard) that drive the behavioral safety matrix. Every call returns
@@ -384,19 +441,27 @@ flowchart TD
   compare-and-swap conflict detection — the `cas-conflict` op probes all three
   CAS guards (stale-hash write, move, and delete must each be refused) —
   byte-identical undo (`undo-roundtrip`), and single-character task toggles
-  with a refused stale `expectText` (`task-toggle`).
+  with a refused stale `expectText` (`task-toggle`). The separate `read-scope`
+  command boots the built server over stdio with `SEEKSTONE_READ_PATHS` hiding a
+  folder, calls every served tool, and fails if anything from the hidden note
+  shows up in a response.
 - **retrieval** scores retrieval *quality* against `queries/golden.json`
   (150 hand-authored queries: 90 description-style semantic, 30 exact-term
   lexical controls, 30 topical, each with an immutable dev/holdout split;
-  drift-guarded in CI) and computes the
-  pre-registered SHA-257 ship gate in code: hybrid must gain ≥ +10 pts hit@5
-  on the semantic subset, regress ≤ 2 pts on the lexical subset, and warm
-  semantic p95 must stay ≤ 15 ms at 10k notes. `--experiments` adds the
-  fusion candidates that lost the recipe bake-off (RRF, weighted-sum,
-  top2mean pooling — reported, never gated); `--shipped` reruns every query
-  through the server's real `search` tool and the real per-vault embedding
-  cache (note: the one harness path that writes outside the repo, honoring
-  `SEEKSTONE_CACHE_DIR`). The committed baseline is
+  drift-guarded in CI). It always runs the lexical, semantic and equal-weight
+  RRF (`hybrid-rrf`) conditions and computes two pre-registered gates in code.
+  The first (SHA-257) judges `hybrid-rrf`: it must gain ≥ +10 pts hit@5 on the
+  semantic subset and regress ≤ 2 pts on the lexical subset, and warm semantic
+  p95 must stay ≤ 15 ms at 10k notes. Gate v2 (SHA-316) judges the shipped
+  hybrid mode on the holdout split: beat `obsidian-tc-graph` on overall hit@5,
+  keep the exact-term subset at 100%, keep warm p95 ≤ 30 ms, and add no runtime
+  dependency. It is reported only when a run includes both of those conditions.
+  `--experiments` adds the other recipe candidates (query routing, the one that
+  shipped, plus weighted-sum and pooling variants), reported and never gated.
+  `--shipped` reruns every query through the server's real `search` tool and the
+  real per-vault embedding cache, which persists outside the repo
+  (`SEEKSTONE_CACHE_DIR`). (`safety`, `read-scope` and `schema-tax` also write
+  scratch vaults to the OS temp dir.) The committed baseline is
   `fixtures/baseline-reports/retrieval-eval.{json,md}`, produced with
   `--model potion-retrieval-32M,potion-base-8M --shipped --split all`.
 - **schema-tax** measures the session-start cost of what the server serves: it
@@ -413,7 +478,7 @@ flowchart TD
 
 ## 5. Quality and CI
 
-Nothing reaches `main` without passing the required checks: tests on three OSes, the changeset check, CodeQL, the CodSpeed speed gate on the hot-path benchmarks in `packages/server/src/bench/` (`*.bench.ts`, run with `npm run bench -w seekstone`), the quality rules (no weakened tests, flaky check, and the factory's scope lock, size limit and failing-test-first), and the review gate (`review-gate.yml`, `scripts/review-gate.mjs`), which needs CodeRabbit's approval of the PR's latest changes. The Linux test leg also runs conformance, the write-safety baseline, schema-tax, docs-sync and coverage gates. The factory workflow (`factory.yml`, `scripts/factory/`) turns a Linear ticket into a PR under the same checks, with the Linear key and the push token kept out of the job where the agent runs. `factory-followup.yml` keeps the PR a draft until CI passes and CodeRabbit has reviewed the head commit, starts a fix run for a failing check, and runs one round on CodeRabbit's open findings before it marks the PR ready. [`QUALITY-GATES.md`](QUALITY-GATES.md) covers each check and how to operate the factory.
+Nothing reaches `main` without passing the required checks: tests on three OSes, the changeset check, CodeQL, the CodSpeed speed gate on the hot-path benchmarks in `packages/server/src/bench/` (`*.bench.ts`, run with `npm run bench -w seekstone`), and the quality rules (no weakened tests, flaky check, and the factory's scope lock, size limit and failing-test-first). The review gate (`review-gate.yml`, `scripts/review-gate.mjs`), which needs CodeRabbit's approval of the PR's latest changes, also runs on every PR, but the branch ruleset does not require it yet, and unresolved review threads don't block a merge either. The Linux test leg also runs conformance, the write-safety baseline, schema-tax, docs-sync, the diagram check and coverage gates. The factory workflow (`factory.yml`, `scripts/factory/`) turns a Linear ticket into a PR under the same checks, with the Linear key and the push token kept out of the job where the agent runs. `factory-followup.yml` keeps the PR a draft until CI passes and CodeRabbit has reviewed the head commit, starts a fix run for a failing check, and runs one round on CodeRabbit's open findings before it marks the PR ready. [`QUALITY-GATES.md`](QUALITY-GATES.md) covers each check and how to operate the factory.
 
 ## 6. The thesis: filesystem-direct vs REST-proxy
 
@@ -427,7 +492,7 @@ flowchart LR
 
     subgraph seekpath["seekstone — filesystem-direct"]
         direction TB
-        s1["in-process MCP server"]
+        s1["one MCP server process (stdio)"]
         s2["in-memory index (MiniSearch)<br/>+ opt-in local embeddings<br/>+ direct file reads"]
         s3["slim payload<br/>~120-char ranked excerpts,<br/>not whole notes"]
         s1 --> s2 --> s3
@@ -473,7 +538,7 @@ are the receipts.
 | `search` | read | Ranked search; `mode`: `lexical` (default) / `semantic` / `hybrid` (opt-in via `SEEKSTONE_SEMANTIC=1`); returns ~120-char excerpts (tunable), not full notes |
 | `query_notes` | read | Structured metadata query: frontmatter predicates + mtime/size/tag/folder filters; compact rows, no note content |
 | `context_pack` | read | Byte-budgeted context pack for a question: ranked excerpts + link-neighborhood summaries + follow-up sources in one call |
-| `read_note` | read | Read a note (with optional outline/frontmatter metadata) |
+| `read_note` | read | Read a note, or one section, block or line range of it (optionally with frontmatter); returns a `contentHash` |
 | `read_notes` | read | Batch-read up to 20 notes or spans under one byte budget (each item via `read_note`) |
 | `list_notes` | read | Enumerate notes, optionally by folder |
 | `list_tags` | read | All tags with usage counts |
@@ -483,7 +548,7 @@ are the receipts.
 | `get_backlinks` | read | Reverse-link lookup for a note |
 | `get_links` | read | Outgoing wikilinks/embeds of a note |
 | `resolve_note` | read | Reference (name/path/alias) → canonical path(s) with provenance |
-| `get_periodic_note` | read | Resolve today's / a given date's periodic note |
+| `get_periodic_note` | read | Resolve today's / a given date's periodic note; `createIfMissing: true` creates it (ignored in read-only mode) |
 | `list_writes` | read | Recent journal entries (seq, tool, paths, undoable) — metadata only |
 | `create_note` | write | Create a new note |
 | `delete_note` | write | Move a note to `.trash/` (recoverable); `permanent: true` unlinks (still undoable via the journal); optional `prevHash` CAS guard |
