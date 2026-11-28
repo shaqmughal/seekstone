@@ -127,8 +127,13 @@ not a multi-file transaction.)
 
 On Linux and macOS, the note's folder is fsynced after the rename too
 (SHA-652), so the rename is as durable as the note's own bytes: once a
-write reports success, the new content survives a power cut as far as a
-plain `fsync` guarantees. On macOS that is weaker: plain `fsync` can return
+write into a folder that already exists reports success, the new content
+survives a power cut as far as a plain `fsync` guarantees. Two cases aren't
+covered yet. A write that creates a new folder (`create_note`, a periodic
+note) doesn't fsync that folder's parent, so a power cut can lose the new
+folder and the note. `move_note` and `delete_note`'s move to `.trash/` use a
+plain rename with no folder fsync, so a power cut can bring the note back at
+its old path. On macOS that is weaker: plain `fsync` can return
 while data sits in the drive's volatile cache, and Node doesn't expose the
 stronger `F_FULLFSYNC`, so a power cut can still lose a recent write there.
 If the file system refuses the folder fsync (some return `EINVAL`), the
