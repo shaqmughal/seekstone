@@ -37,7 +37,7 @@ function isClosed(token, lines) {
  * 1-indexed and point at the opening fence.
  */
 export function mermaidBlocks(text) {
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/\r\n?|\n/);
   // A final newline is not a line of its own.
   if (lines.at(-1) === '') lines.pop();
   const blocks = [];

@@ -23,6 +23,14 @@ describe('mermaidBlocks', () => {
     expect(mermaidBlocks(text).blocks).toEqual([{ line: 3, source: 'flowchart TD\n  a --> b' }]);
   });
 
+  // markdown-it counts a lone CR as a line break, so the guard must too.
+  it('reads a file with lone CR line endings', () => {
+    expect(mermaidBlocks(good.replaceAll('\n', '\r'))).toEqual({
+      blocks: [{ line: 1, source: 'flowchart TD\n    a --> b' }],
+      unclosed: [],
+    });
+  });
+
   it('ignores other languages, inline code and fences shown inside another fence', () => {
     const text = doc(
       '```ts',
