@@ -126,22 +126,17 @@ referencing notes are each individually atomic. This is per-file crash-safety,
 not a multi-file transaction.)
 
 On Linux and macOS, the note's folder is fsynced after the rename too
-(SHA-652), so the rename is as durable as the note's own bytes: once a
-write into a folder that already exists reports success, the new content
-survives a power cut as far as a plain `fsync` guarantees. Two cases aren't
-covered yet. A write that creates a new folder (`create_note`, a periodic
-note) doesn't fsync that folder's parent, so a power cut can lose the new
-folder and the note. `move_note` and `delete_note`'s move to `.trash/` use a
-plain rename with no folder fsync, so a power cut can bring the note back at
-its old path. On macOS that is weaker: plain `fsync` can return
-while data sits in the drive's volatile cache, and Node doesn't expose the
-stronger `F_FULLFSYNC`, so a power cut can still lose a recent write there.
-If the file system refuses the folder fsync (some return `EINVAL`), the
-write still succeeds, because the rename has already happened, and the
-server logs it once per folder at `debug`; there the old content can come
-back after a power cut. Windows is unchanged: Node can't open a folder for
-fsync, so the rename's durability is up to the file system and the note can
-hold its old content after a power cut. On every platform, it's never torn.
+(SHA-652). A successful write then survives a power cut as far as a plain
+`fsync` guarantees, except a write into a folder not yet synced to its
+parent (such as one `create_note` just made) or a `move_note` or trash
+rename. On macOS that is weaker: plain `fsync` can leave data in the drive's
+volatile cache, and Node doesn't expose `F_FULLFSYNC`, so a power cut can
+still lose a recent write there. If the file system refuses the folder fsync
+(some return `EINVAL`), the write still succeeds, because the rename has
+already happened, and the server logs it once per folder at `debug`; there
+the old content can come back after a power cut. Windows is unchanged: Node
+can't open a folder for fsync, so after a power cut the note can hold its
+old content. On every platform, it's never torn.
 
 Each write uses its own temp file next to the note, named
 `.<note>.<process tag><counter>.seekstone-tmp` and created exclusively. Two
