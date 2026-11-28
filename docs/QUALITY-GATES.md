@@ -90,6 +90,7 @@ The queue only acts on PRs where a maintainer turned on auto-merge.
 - `npm run harness -- schema-tax --check`: the tool list the built server serves matches the committed schema-tax baseline. A new or changed tool needs a re-measured baseline in the same PR (CONTRIBUTING, "Adding a tool, prompt, or resource").
 - `node scripts/check-docs-sync.mjs`: docs agree with the code and every headline figure matches `benchmarks.json`.
 - `node scripts/check-action-inputs.mjs`: inputs passed to pinned GitHub Actions exist on the pinned version.
+- `node scripts/check-mermaid.mjs`: every mermaid diagram in the tracked Markdown parses. It doesn't check that a diagram is accurate or readable.
 - Coverage gates for server, harness and core, with thresholds in each package's `vitest.config.ts`.
 
 ### Coverage on Codecov
