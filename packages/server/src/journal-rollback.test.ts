@@ -18,8 +18,8 @@ const fail = vi.hoisted(() => ({
   rollbackFsync: false,
   manifestRename: false,
   truncate: false,
-  /** The void row's write writes half the row, then throws. 'crash' saves the file first. */
-  voidWrite: '' as '' | 'error' | 'crash',
+  /** The void row's write writes half the row, then throws ('short' returns instead). */
+  voidWrite: '' as '' | 'short' | 'error' | 'crash', // 'crash' saves the file first.
 }));
 /** The manifest as it was when the failing fsync ran: the row is on disk. */
 const seen = vi.hoisted(() => ({
@@ -51,7 +51,9 @@ vi.mock('node:fs', async (importOriginal) => {
     if (m !== undefined) seen.calls.push('write');
     if (fail.voidWrite !== '' && m !== undefined && !m.append) {
       const crash = fail.voidWrite === 'crash';
+      const short = fail.voidWrite === 'short';
       fail.voidWrite = '';
+      if (short) return fs.writeSync(fd, buf, off, Math.floor(len / 2), pos);
       if (crash) seen.crash.cut = fs.readFileSync(m.path, 'utf8');
       fs.writeSync(fd, buf, off, Math.floor(len / 2), pos);
       if (crash) seen.crash.torn = fs.readFileSync(m.path, 'utf8');
@@ -249,7 +251,7 @@ describe('Journal: a void row keeps a rolled-back seq (SHA-662)', () => {
     await write(a, 'longer-c');
     // undo_write refreshes first, and its seq now names the void row, not c.
     await expect(undoWrite(ctxOf(b), { seq: 2 })).rejects.toThrow(/"error":"nothing_to_undo"/);
-    expect(b.get(2)).toEqual({ seq: 2, ts: failedRowTs(), tool: 'void', files: [] });
+    expect(b.get(2)).toEqual({ seq: 2, ts: failedRowTs(), tool: 'void', files: [], undoOf: 2 });
     expect(tools(b)).toEqual(['3longer-c', '1a']);
   });
 
@@ -307,8 +309,11 @@ describe('Journal: a void row keeps a rolled-back seq (SHA-662)', () => {
     const aRow = await readFile(manifest(), 'utf8');
     fail.manifestFsync = true;
     fail.voidWrite = 'error';
+    seen.ops = [];
     await expect(write(j, 'b')).rejects.toThrow('EIO: i/o error, fsync');
     expect(fail.voidWrite).toBe('');
+    // The append's fsync, the cut, then the fallback cut and its own fsync.
+    expect(seen.ops).toEqual(['fsync', 'ftruncate', 'ftruncate', 'fsync']);
     expect(await readFile(manifest(), 'utf8')).toBe(aRow);
     expect(warnings.some((w) => w.includes('void row'))).toBe(true);
     await write(j, 'c');
@@ -342,29 +347,26 @@ describe('Journal: a void row keeps a rolled-back seq (SHA-662)', () => {
     }
   });
 
-  it('a void row counts toward the entry cap but keeps the newest real write', async () => {
-    const j = await Journal.open(vault, CAP, { log });
-    await write(j, 'x');
-    await write(j, 'a');
-    // The first compaction fails, the second drops x but keeps a and its void rows.
-    for (const rows of ['x a void', 'a void void']) {
-      fail.manifestFsync = true;
-      fail.manifestRename = rows.startsWith('x');
-      await expect(write(j, 'b')).rejects.toThrow('EIO: i/o error, fsync');
-      expect((await manifestRows()).join(' ')).toBe(rows);
-    }
-    expect(warnings.filter((w) => w.includes('compaction failed'))).toHaveLength(1);
-    await write(j, 'd');
-    expect(await manifestRows()).toEqual(['void', 'd']);
-  });
-
-  it('leaves the byte cap to the next commit after a void row', async () => {
+  it('a failed write evicts nothing; the next successful write applies the caps', async () => {
     const j = await Journal.open(vault, { maxBytes: 6, maxEntries: 1 }, { log });
     await journalWrite({ journal: j }, 'a', 'a.md', 'aaaa', 'v2');
-    // b's pre-image is stored before the append fails: 8 bytes, over the cap.
+    // b's pre-image is stored before the append fails: 8 bytes, over the byte cap.
     fail.manifestFsync = true;
     await expect(journalWrite({ journal: j }, 'b', 'b.md', 'bbbb', 'v2')).rejects.toThrow(/EIO/);
+    expect(await manifestRows()).toEqual(['a', 'void']);
     expect(j.list({}).writes).toEqual([expect.objectContaining({ tool: 'a', undoable: true })]);
+    await write(j, 'd');
+    expect(await manifestRows()).toEqual(['d']);
+  });
+
+  it('finishes a void row that is written short', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    await write(j, 'a');
+    fail.manifestFsync = true;
+    fail.voidWrite = 'short';
+    await expect(write(j, 'b')).rejects.toThrow(/EIO/);
+    expect(fail.voidWrite).toBe('');
+    expect(await manifestRows()).toEqual(['a', 'void']);
   });
 
   it('adds no manifest calls to a normal commit', async () => {

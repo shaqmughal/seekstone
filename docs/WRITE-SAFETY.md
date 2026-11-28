@@ -336,26 +336,26 @@ leaves an entry whose `postHash` does not match disk — `undo_write` reports
 that as a conflict rather than restoring blindly. A journal write failure
 aborts the vault write: while the journal is enabled, an unjournalable write
 does not proceed. A write whose journal row can't be recorded fails and
-leaves no row: a failed append is cut back off the manifest and replaced by a
-void row with the same `seq`, `{ seq, ts, tool: "void", files: [] }`, before
-the error is returned, and the result is fsynced. The `seq` is never handed out
-again, by this server or any other sharing the vault, older versions included:
-to them the void row is an ordinary entry with no files. `list_writes` doesn't
-show void rows, the default `undo_write` skips them, and `undo_write({ seq })`
-on one reports `nothing_to_undo`. Void rows count toward
-`SEEKSTONE_HISTORY_MAX_ENTRIES` like any row, as older servers count them, so
-every server compacts the manifest the same way. The entry cap is applied
-right after a void row too, but it never drops the newest real write or the
-void rows after it. An older server doesn't know void rows, so its
-`undo_write` can pick one as its target, the default included. It then
-journals an undo that restores nothing and reports success. That undo row can
-push the newest real write out under the entry cap. Upgrade every server that
-shares a vault. If the void row can't be
-written, the cut alone stays and the server logs a warning; the next write
-then reuses that `seq`, and another
-server that listed the failed row could have its `undo_write` for that `seq`
-find the new write. If even the cut fails, the row may stay, and the server
-logs a warning. Retention has two caps, and they evict differently. Over
+leaves no row: a failed append is cut back off the manifest and replaced by
+a void row with the same `seq`, `{ seq, ts, tool: "void", files: [], undoOf:
+seq }`, before the error is returned, and the result is fsynced. No server
+on a version with this rollback (0.28.0 or later) hands that `seq` out
+again. `list_writes` doesn't show void rows, the default `undo_write` skips
+them, and `undo_write({ seq })` on one reports `nothing_to_undo`. A failed
+write evicts nothing. Void rows count toward `SEEKSTONE_HISTORY_MAX_ENTRIES`
+like any row, as older servers count them, and the next successful write
+applies the caps, so a run of failed writes can leave the manifest over the
+cap until then, and can then push old entries out. A server older than void
+rows reads one as an undo entry, so its default undo skips it, but its
+`undo_write({ seq })` on that number restores nothing and reports success. A
+server older than 0.28.0 is worse: if it read a failed row before the cut,
+it can write it back when it compacts the manifest and drop a real write's
+history. Upgrade every server that shares a vault, and stop them all before
+upgrading. If the void row can't be written, or the server stops before
+writing it, the cut alone stays; the next write then reuses that `seq`, and
+another server that listed the failed row could have its `undo_write` for
+that `seq` find the new write. If even the cut fails, the row may stay, and
+the server logs a warning. Retention has two caps, and they evict differently. Over
 `SEEKSTONE_HISTORY_MAX_SIZE` (default 50 MB of stored pre-images), the oldest
 entries' pre-images are deleted but their rows stay, listed with
 `undoable: false`; the entry just committed is never evicted this way. The
