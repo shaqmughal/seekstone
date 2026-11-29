@@ -534,6 +534,85 @@ describe('Journal with short writes', () => {
     await expectAnotherProcessCommits();
   });
 
+  // SHA-577 review: the deadline pass itself can't read our abandoned lock.
+  // That read proves nothing, so the creator still retries the removal of the
+  // lock it abandoned instead of leaving it with its live pid.
+  it('a creator removes its abandoned lock even when the deadline read fails', async () => {
+    const j = await Journal.open(vault, BIG);
+    const lock = join(vault, HISTORY_DIR, 'manifest.lock');
+    mode.current = {
+      kind: 'beforeLockToken',
+      run: () => {
+        stall(61_000);
+        const claim = `${lock}.${(inspectLock(lock) as LockSnapshot).key}.claim`;
+        writeFileSync(claim, JSON.stringify({ pid: process.pid, host: hostname(), id: 'remover' }));
+        // abandon() reads the lock; the deadline pass and every later read
+        // fail until the remover drops its claim.
+        unreadableLock.skip = 1;
+        unreadableLock.on = true;
+        setTimeout(() => {
+          unreadableLock.on = false;
+          unlinkSync(claim);
+        }, 50);
+      },
+    };
+    await expect(write(j, 'a', 'v1', 'v2')).rejects.toThrow(/timed out/);
+    await expectAnotherProcessCommits();
+  });
+
+  // SHA-577 review: an error while removing the abandoned lock must not
+  // replace the timeout (and its recovery advice), and one failed attempt
+  // must not end the cleanup.
+  it('a creator reports the timeout and keeps retrying when one removal attempt throws', async () => {
+    const j = await Journal.open(vault, BIG);
+    const lock = join(vault, HISTORY_DIR, 'manifest.lock');
+    mode.current = {
+      kind: 'beforeLockToken',
+      run: () => {
+        stall(61_000);
+        const claim = `${lock}.${(inspectLock(lock) as LockSnapshot).key}.claim`;
+        writeFileSync(claim, JSON.stringify({ pid: process.pid, host: hostname(), id: 'remover' }));
+        setTimeout(() => {
+          unlinkSync(claim);
+          // Our next claim's token write fails once with EIO.
+          mode.current = { kind: 'beforeLockToken', run: () => {}, fail: true };
+        }, 50);
+      },
+    };
+    await expect(write(j, 'a', 'v1', 'v2')).rejects.toThrow(/timed out/);
+    expect(mode.current.kind).toBe('normal'); // the EIO was injected
+    await expectAnotherProcessCommits();
+  });
+
+  // SHA-577 review: the cleanup is bounded. If the claim is never freed, the
+  // creator gives up after half of LOCK_STALE_MS, logs why and still throws
+  // the timeout.
+  it('a creator that cannot remove its abandoned lock logs it and reports the timeout', async () => {
+    const warn = vi.fn();
+    const log = { level: 'warn' as const, error() {}, warn, info() {}, debug() {} };
+    const j = await Journal.open(vault, BIG, { log });
+    const lock = join(vault, HISTORY_DIR, 'manifest.lock');
+    const realPerf = performance.now.bind(performance);
+    mode.current = {
+      kind: 'beforeLockToken',
+      run: () => {
+        stall(61_000);
+        const claim = `${lock}.${(inspectLock(lock) as LockSnapshot).key}.claim`;
+        writeFileSync(claim, JSON.stringify({ pid: process.pid, host: hostname(), id: 'remover' }));
+        // The remover never lets go; 50 ms in, the cleanup budget runs out.
+        setTimeout(() => {
+          vi.spyOn(performance, 'now').mockImplementation(() => realPerf() + 77_000);
+        }, 50);
+      },
+    };
+    await expect(write(j, 'a', 'v1', 'v2')).rejects.toThrow(/timed out/);
+    expect(warn).toHaveBeenCalledWith(
+      'journal: could not remove the history lock this process abandoned',
+      { error: 'still there after 15000 ms of retries' },
+    );
+    expect(inspectLock(lock)).toBeDefined();
+  });
+
   // SHA-566 review: hash the bytes, not their UTF-8 decoding. An invalid byte
   // decodes to U+FFFD, so a corrupt blob could match a pre-image containing it.
   it('rejects a blob whose bytes differ even when they decode to the same text', async () => {

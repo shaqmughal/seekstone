@@ -132,6 +132,8 @@ function newToken(): string {
 }
 /** Lock and claim files this process created and then gave up on (by exact identity). */
 const abandoned = new Set<string>();
+/** The last file abandoned at each path, for when a later read of it fails. */
+const lastAbandoned = new Map<string, LockSnapshot>();
 
 /**
  * Read the journal settings from env. Returns undefined when the journal is
@@ -835,9 +837,14 @@ export class Journal {
         // A lock we abandoned carries our live pid, so other processes would
         // wait on it until we write again or exit. Remove it before giving up.
         // retryNow doesn't mean it is gone: the pass may have cleared only a
-        // dead claim on it.
-        if (seen && abandoned.has(seen.exact)) {
-          await removeAbandoned(this.lockPath, seen);
+        // dead claim on it. A failed read proves nothing either, so then we
+        // try the last lock we abandoned; the removal rechecks its identity.
+        const mine = seen ? abandoned.has(seen.exact) && seen : lastAbandoned.get(this.lockPath);
+        const err = mine ? await removeAbandoned(this.lockPath, mine) : undefined;
+        if (err !== undefined) {
+          this.log?.warn('journal: could not remove the history lock this process abandoned', {
+            error: String(err),
+          });
         }
         throw new Error(
           `journal: timed out waiting for the history lock ${this.lockPath} (held by ${seen?.body || 'unknown'}). ` +
@@ -970,6 +977,7 @@ function abandon(path: string, fd: number, cleanUp: boolean): void {
     if (snap && snap.key === fileKey(fstatSync(fd, { bigint: true }))) {
       mine = snap;
       abandoned.add(snap.exact);
+      lastAbandoned.set(path, snap);
     }
   } finally {
     closeSync(fd);
@@ -990,13 +998,23 @@ function abandon(path: string, fd: number, cleanUp: boolean): void {
  * it, and a claim is held only for one read and one unlink, so this usually
  * succeeds within a retry or two. It stops once the file at `path` is gone
  * or is no longer the one we abandoned (`removeIfUnchanged` can return true
- * without removing anything, when the claim vanished under it).
+ * without removing anything, when the claim vanished under it). An attempt
+ * that throws is retried too. If the file may still be there when time runs
+ * out, returns why (the last error), so the caller can log it and still
+ * report its own timeout.
  */
-async function removeAbandoned(path: string, seen: LockSnapshot): Promise<void> {
+async function removeAbandoned(path: string, seen: LockSnapshot): Promise<unknown> {
   const until = performance.now() + LOCK_STALE_MS / 2;
+  let failed: unknown;
   for (;;) {
-    removeIfUnchanged(path, seen);
-    if (!stillAbandoned(path, seen) || performance.now() >= until) return;
+    try {
+      removeIfUnchanged(path, seen);
+      if (!stillAbandoned(path, seen)) return undefined;
+    } catch (err) {
+      failed = err;
+    }
+    if (performance.now() >= until)
+      return failed ?? `still there after ${LOCK_STALE_MS / 2} ms of retries`;
     await sleep(LOCK_RETRY_MS);
   }
 }
