@@ -166,19 +166,15 @@ export async function moveNote(
   }
 
   await mkdir(dirname(absTo), { recursive: true });
-  await rename(absFrom, absTo);
+  // Rename onto the replaced entry's own name: NTFS would take `to`'s spelling.
+  await rename(absFrom, toKey === givenKey ? absTo : join(ctx.vaultRoot, toKey));
 
   // Drop the old entry. removeDoc clears the moved note's own outgoing refs
   // first, while that entry is still readable. Inbound refs stay under the
   // old key until the linkers are re-registered below, so they aren't parked.
   removeDoc(ctx, fromKey, { parkInbound: false });
-  // Index under the name now on disk: on a respelled overwrite APFS keeps the
-  // replaced spelling and NTFS takes `to`'s. keyOnDisk doesn't throw, so it
-  // can't fail a finished move.
-  const respelled = replacedKey !== undefined && replacedKey !== givenKey;
-  const destKey = respelled ? await keyOnDisk(ctx.vaultRoot, toKey) : toKey;
   if (replacedKey !== undefined) removeDoc(ctx, replacedKey, { parkInbound: false });
-  if (upsertDoc(ctx, buildDoc(destKey, raw))) addNoteBacklinks(ctx, destKey, raw);
+  if (upsertDoc(ctx, buildDoc(toKey, raw))) addNoteBacklinks(ctx, toKey, raw);
 
   // One resolution snapshot for both loops below: they change note content
   // but never which paths exist or their aliases.
@@ -221,7 +217,7 @@ export async function moveNote(
 
   const result: MoveNoteResult = {
     from: fromKey,
-    to: destKey,
+    to: toKey,
     notesRewritten,
     linksRewritten,
     contentHash: contentHash(raw),

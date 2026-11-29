@@ -224,9 +224,10 @@ describe('moveNote', () => {
       // One file under two spellings: the old destination was overwritten,
       // so its link rewrite must not run and clobber the moved note.
       expect(result.notesRewritten).toBe(0);
-      // The index holds one entry for it, under the name now on disk, with
-      // the moved content. The replaced note's outgoing links are gone.
+      // One index entry, under the replaced note's name, which stays the name
+      // on disk (SHA-661), with the moved content. Its old links are gone.
       const stored = await storedSpelling(dstKey);
+      expect(stored).toBe(dstKey);
       expect([...local.notes.keys()].sort()).toEqual([otherKey, stored].sort());
       expect(local.notes.get(stored)?.raw).toBe(srcRaw);
       expect(local.backlinks.get(otherKey) ?? []).toEqual([]);
