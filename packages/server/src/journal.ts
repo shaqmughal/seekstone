@@ -834,7 +834,9 @@ export class Journal {
       if (Date.now() > deadline) {
         // A lock we abandoned carries our live pid, so other processes would
         // wait on it until we write again or exit. Remove it before giving up.
-        if (!retryNow && seen && abandoned.has(seen.exact)) {
+        // retryNow doesn't mean it is gone: the pass may have cleared only a
+        // dead claim on it.
+        if (seen && abandoned.has(seen.exact)) {
           await removeAbandoned(this.lockPath, seen);
         }
         throw new Error(
@@ -986,17 +988,28 @@ function abandon(path: string, fd: number, cleanUp: boolean): void {
  * Keep trying to remove a lock this process abandoned, for up to half of
  * LOCK_STALE_MS. A removal fails while another process holds the claim for
  * it, and a claim is held only for one read and one unlink, so this usually
- * succeeds within a retry or two. It stops once the file at `path` is no
- * longer the one we abandoned (`removeIfUnchanged` can return true without
- * removing anything, when the claim vanished under it).
+ * succeeds within a retry or two. It stops once the file at `path` is gone
+ * or is no longer the one we abandoned (`removeIfUnchanged` can return true
+ * without removing anything, when the claim vanished under it).
  */
 async function removeAbandoned(path: string, seen: LockSnapshot): Promise<void> {
   const until = performance.now() + LOCK_STALE_MS / 2;
   for (;;) {
     removeIfUnchanged(path, seen);
-    if (inspectLock(path)?.exact !== seen.exact || performance.now() >= until) return;
+    if (!stillAbandoned(path, seen) || performance.now() >= until) return;
     await sleep(LOCK_RETRY_MS);
   }
+}
+
+/**
+ * True if `path` may still be the file we abandoned. A file that can't be
+ * read for now proves nothing, so it counts while its identity still matches.
+ */
+function stillAbandoned(path: string, seen: LockSnapshot): boolean {
+  const now = inspectLock(path);
+  if (now) return now.exact === seen.exact;
+  const st = statSync(path, { bigint: true, throwIfNoEntry: false });
+  return st !== undefined && fileKey(st) === seen.key;
 }
 
 /** True if the blob at `path` exists and its bytes hash to `hash`. */
