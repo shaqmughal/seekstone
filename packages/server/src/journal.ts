@@ -796,8 +796,11 @@ export class Journal {
    * a lock or claim file and writing its token never uses that file: a
    * waiter may already be removing it. It records the file as abandoned
    * (this process then treats it as gone), removes it if it can, and tries
-   * again. A creator that wrote in time is safe: no waiter could have judged
-   * its file stale before the token appeared.
+   * again. If the deadline has passed by then, it still retries removing an
+   * abandoned lock for up to half of LOCK_STALE_MS before it gives up: the
+   * lock carries its live pid, and other processes would wait on it. A
+   * creator that wrote in time is safe: no waiter could have judged its file
+   * stale before the token appeared.
    *
    * Removing a lock by path is racy on its own: two waiters can judge the
    * same dead lock, and the slower one would delete the lock the faster one
@@ -829,6 +832,11 @@ export class Journal {
       }
       // Every pass checks the deadline, immediate retries included.
       if (Date.now() > deadline) {
+        // A lock we abandoned carries our live pid, so other processes would
+        // wait on it until we write again or exit. Remove it before giving up.
+        if (!retryNow && seen && abandoned.has(seen.exact)) {
+          await removeAbandoned(this.lockPath, seen);
+        }
         throw new Error(
           `journal: timed out waiting for the history lock ${this.lockPath} (held by ${seen?.body || 'unknown'}). ` +
             'If that process is not a running seekstone server, stop every seekstone server that shares this vault, then delete the file.',
@@ -971,6 +979,23 @@ function abandon(path: string, fd: number, cleanUp: boolean): void {
     } catch {
       /* left for the next attempt, or for age-based recovery */
     }
+  }
+}
+
+/**
+ * Keep trying to remove a lock this process abandoned, for up to half of
+ * LOCK_STALE_MS. A removal fails while another process holds the claim for
+ * it, and a claim is held only for one read and one unlink, so this usually
+ * succeeds within a retry or two. It stops once the file at `path` is no
+ * longer the one we abandoned (`removeIfUnchanged` can return true without
+ * removing anything, when the claim vanished under it).
+ */
+async function removeAbandoned(path: string, seen: LockSnapshot): Promise<void> {
+  const until = performance.now() + LOCK_STALE_MS / 2;
+  for (;;) {
+    removeIfUnchanged(path, seen);
+    if (inspectLock(path)?.exact !== seen.exact || performance.now() >= until) return;
+    await sleep(LOCK_RETRY_MS);
   }
 }
 
