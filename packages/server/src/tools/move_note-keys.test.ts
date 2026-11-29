@@ -1,0 +1,202 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { link, lstat, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ServerContext } from '../context.js';
+import { buildIndex } from '../index/build.js';
+import { Journal } from '../journal.js';
+import { PERMISSIVE_POLICY } from '../policy.js';
+import { listWrites } from './list_writes.js';
+import { moveNote } from './move_note.js';
+import { undoWrite } from './undo_write.js';
+
+// Count the calls key resolution would make, passing every call through.
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, lstat: vi.fn(fs.lstat), readdir: vi.fn(fs.readdir) };
+});
+
+// SHA-661: after every move and undo the live index matches a fresh build.
+
+// Whether the temp filesystem folds case.
+const caseInsensitiveFs = (() => {
+  const dir = mkdtempSync(join(tmpdir(), 'seekstone-fs-probe-'));
+  writeFileSync(join(dir, 'probe.md'), '');
+  const folds = existsSync(join(dir, 'PROBE.md'));
+  rmSync(dir, { recursive: true, force: true });
+  return folds;
+})();
+
+let vault: string;
+let ctx: ServerContext;
+
+async function seed(files: Record<string, string>, journal = true): Promise<void> {
+  for (const [path, raw] of Object.entries(files)) await writeFile(join(vault, path), raw, 'utf8');
+  const built = await buildIndex(vault);
+  ctx = {
+    vaultRoot: vault,
+    index: built.index,
+    notes: built.notes,
+    generation: 0,
+    backlinks: built.backlinks,
+    attachments: built.attachments,
+    policy: PERMISSIVE_POLICY,
+  };
+  if (journal) ctx.journal = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 1e6 });
+}
+
+function snapshot(c: Pick<ServerContext, 'notes' | 'backlinks'>): unknown {
+  return {
+    notes: [...c.notes].map(([k, d]) => `${k}\0${d.raw}`).sort(),
+    backlinks: [...c.backlinks]
+      .filter(([, refs]) => refs.length > 0)
+      .map(([k, refs]) => `${k} <- ${refs.map((r) => `${r.path}:${r.line}`).join(',')}`)
+      .sort(),
+  };
+}
+
+async function expectIndexMatchesFreshBuild(): Promise<void> {
+  expect(snapshot(ctx)).toEqual(snapshot(await buildIndex(vault)));
+}
+
+const disk = (rel: string) => readFile(join(vault, rel), 'utf8');
+
+beforeEach(async () => {
+  vault = await mkdtemp(join(tmpdir(), 'seekstone-move-keys-'));
+});
+
+afterEach(async () => {
+  await rm(vault, { recursive: true, force: true });
+});
+
+describe('move_note keys (SHA-661)', () => {
+  it('normalizes to: ./dst.md in link text, the journal, the result and the index', async () => {
+    await seed({ 'src.md': '# Src\n', 'ref.md': 'See [[src]] and [md](src.md).\n' });
+
+    const result = await moveNote(ctx, { from: 'src.md', to: './dst.md' });
+
+    expect(result.to).toBe('dst.md');
+    expect(await disk('ref.md')).toBe('See [[dst]] and [md](dst.md).\n');
+    expect(listWrites(ctx, {}).writes[0]?.paths.sort()).toEqual(['dst.md', 'ref.md', 'src.md']);
+    await expectIndexMatchesFreshBuild();
+
+    await undoWrite(ctx, {});
+    expect(await disk('src.md')).toBe('# Src\n');
+    expect(await disk('ref.md')).toBe('See [[src]] and [md](src.md).\n');
+    await expectIndexMatchesFreshBuild();
+  });
+
+  it('normalizes a respelled from: one index entry after the move and after undo', async () => {
+    await seed({ 'Beta.md': '# Beta\n', 'ref.md': 'See [[Beta]].\n' });
+
+    if (caseInsensitiveFs) {
+      const result = await moveNote(ctx, { from: 'BETA.md', to: 'Moved.md' });
+      expect(result.from).toBe('Beta.md');
+      expect([...ctx.notes.keys()].sort()).toEqual(['Moved.md', 'ref.md']);
+      expect(listWrites(ctx, {}).writes[0]?.paths).toContain('Beta.md');
+      await expectIndexMatchesFreshBuild();
+      await undoWrite(ctx, {});
+      expect([...ctx.notes.keys()].sort()).toEqual(['Beta.md', 'ref.md']);
+    } else {
+      // BETA.md is a different name, and no such file exists.
+      await expect(moveNote(ctx, { from: 'BETA.md', to: 'Moved.md' })).rejects.toThrow(
+        'Note not found',
+      );
+    }
+    await expectIndexMatchesFreshBuild();
+  });
+
+  it('undoes a self case-rename note.md -> Note.md and brings back note.md <- ref.md', async () => {
+    await seed({ 'note.md': '# Note\n', 'ref.md': 'See [[note]].\n' });
+
+    const result = await moveNote(ctx, { from: 'note.md', to: 'Note.md', overwrite: true });
+    expect(result.to).toBe('Note.md');
+    expect(await readdir(vault)).toContain('Note.md');
+    await expectIndexMatchesFreshBuild();
+
+    const undone = await undoWrite(ctx, {});
+    expect(undone.restored.map((r) => r.path).sort()).toEqual(['Note.md', 'note.md']);
+    const names = await readdir(vault);
+    expect(names).toContain('note.md');
+    expect(names).not.toContain('Note.md');
+    expect(await disk('note.md')).toBe('# Note\n');
+    expect((ctx.backlinks.get('note.md') ?? []).map((r) => r.path)).toEqual(['ref.md']);
+    await expectIndexMatchesFreshBuild();
+
+    // Undoing the undo renames it again.
+    await undoWrite(ctx, { seq: undone.undoSeq });
+    expect(await readdir(vault)).toContain('Note.md');
+    await expectIndexMatchesFreshBuild();
+  });
+
+  it('a move onto its own name changes nothing', async () => {
+    await seed({ 'same.md': '# Same\n' });
+    const result = await moveNote(ctx, { from: 'same.md', to: './same.md', overwrite: true });
+    expect(result).toMatchObject({ from: 'same.md', to: 'same.md', notesRewritten: 0 });
+    expect(await disk('same.md')).toBe('# Same\n');
+    expect(listWrites(ctx, {}).total).toBe(0);
+    await expectIndexMatchesFreshBuild();
+  });
+
+  it('5a: rewrites an indexed hard link to an unindexed destination', async () => {
+    await seed({ 'src.md': '# Src\n', 'hl.md': 'See [[src]].\n' });
+    // dst.md is a second name for hl.md that the index hasn't seen yet.
+    await link(join(vault, 'hl.md'), join(vault, 'dst.md'));
+
+    await moveNote(ctx, { from: 'src.md', to: 'dst.md', overwrite: true });
+
+    expect(await disk('dst.md')).toBe('# Src\n');
+    expect(await disk('hl.md')).toBe('See [[dst]].\n');
+    await expectIndexMatchesFreshBuild();
+  });
+
+  it('5b: keeps an indexed note whose hard link under a respelled name is overwritten', async () => {
+    await seed({ 'src.md': '# Src\n', 'dst.md': 'See [[src]].\n' });
+    // Case-sensitive: DST.md is a separate name for dst.md's file.
+    // Case-insensitive: DST.md is dst.md itself.
+    if (!caseInsensitiveFs) await link(join(vault, 'dst.md'), join(vault, 'DST.md'));
+
+    await moveNote(ctx, { from: 'src.md', to: 'DST.md', overwrite: true });
+
+    expect(await disk('DST.md')).toBe('# Src\n');
+    if (!caseInsensitiveFs) {
+      expect(ctx.notes.has('dst.md')).toBe(true);
+      expect(await disk('dst.md')).toBe('See [[DST]].\n');
+    }
+    await expectIndexMatchesFreshBuild();
+  });
+
+  it('undoes a move journaled before SHA-661 with a raw ./ path', async () => {
+    const src = '# Src\n';
+    const [refPre, refPost] = ['See [[src]].\n', 'See [[./dst]].\n'];
+    await seed({ 'src.md': src, 'ref.md': refPre });
+    const txn = ctx.journal?.begin('move_note');
+    await txn?.add('src.md', src, null);
+    await txn?.add('./dst.md', null, src);
+    await txn?.add('ref.md', refPre, refPost);
+    await txn?.commit();
+    await rename(join(vault, 'src.md'), join(vault, 'dst.md'));
+    await writeFile(join(vault, 'ref.md'), refPost, 'utf8');
+    await seed({});
+
+    await undoWrite(ctx, {});
+
+    expect(await disk('src.md')).toBe(src);
+    expect(await disk('ref.md')).toBe(refPre);
+    await expect(lstat(join(vault, 'dst.md'))).rejects.toThrow();
+    await expectIndexMatchesFreshBuild();
+  });
+
+  it('a plain move resolves its keys without lstat or readdir', async () => {
+    await seed({ 'plain.md': '# Plain\n', 'ref.md': 'See [[plain]].\n' }, false);
+    vi.mocked(lstat).mockClear();
+    vi.mocked(readdir).mockClear();
+
+    await moveNote(ctx, { from: 'plain.md', to: 'moved.md' });
+
+    expect(vi.mocked(lstat)).not.toHaveBeenCalled();
+    expect(vi.mocked(readdir)).not.toHaveBeenCalled();
+    expect(await disk('ref.md')).toBe('See [[moved]].\n');
+  });
+});
