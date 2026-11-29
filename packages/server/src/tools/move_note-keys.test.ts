@@ -1,5 +1,5 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { link, lstat, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,7 +14,7 @@ import { undoWrite } from './undo_write.js';
 // Count the calls key resolution would make, passing every call through.
 vi.mock('node:fs/promises', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...fs, lstat: vi.fn(fs.lstat), readdir: vi.fn(fs.readdir) };
+  return { ...fs, lstat: vi.fn(fs.lstat), open: vi.fn(fs.open), readdir: vi.fn(fs.readdir) };
 });
 
 // SHA-661: after every move and undo the live index matches a fresh build.
@@ -63,10 +63,11 @@ async function expectIndexMatchesFreshBuild(): Promise<void> {
 const disk = (rel: string) => readFile(join(vault, rel), 'utf8');
 
 beforeEach(async () => {
-  vault = await mkdtemp(join(tmpdir(), 'seekstone-move-keys-'));
+  vault = mkdtempSync(join(tmpdir(), 'seekstone-move-keys-'));
 });
 
 afterEach(async () => {
+  vi.mocked(open).mockReset();
   await rm(vault, { recursive: true, force: true });
 });
 
@@ -165,6 +166,38 @@ describe('move_note keys (SHA-661)', () => {
       expect(await disk('dst.md')).toBe('See [[DST]].\n');
     }
     await expectIndexMatchesFreshBuild();
+  });
+
+  it('refuses a folded destination that is another file or not writable', async () => {
+    await seed({ 'src.md': '# Src\n', 'dst.md': '# Dst\n' });
+    await writeFile(join(vault, 'DST.md'), '# Other\n', 'utf8');
+    const kept = await disk('dst.md');
+    // Emulate a filesystem that folds differently from foldPath: the lookup
+    // opens DST.md, but the folded name match finds dst.md.
+    const names = (await readdir(vault)).filter((n) => n !== 'DST.md');
+    const move = () => moveNote(ctx, { from: 'src.md', to: 'DST.md', overwrite: true });
+    ctx.policy = { readOnly: false, writeGlobs: ['**', '!dst.md'] };
+    vi.mocked(readdir).mockResolvedValueOnce(names as never);
+    await expect(move()).rejects.toThrow('"dst.md" is outside SEEKSTONE_WRITE_PATHS');
+    if (!caseInsensitiveFs) {
+      ctx.policy = PERMISSIVE_POLICY;
+      vi.mocked(readdir).mockResolvedValueOnce(names as never);
+      await expect(move()).rejects.toThrow('DST.md and dst.md are different files');
+    }
+    expect(await disk('dst.md')).toBe(kept);
+    expect(await disk('src.md')).toBe('# Src\n');
+  });
+
+  it('keeps the moved note when undo fails before the old name is back', async () => {
+    await seed({ 'src.md': '# Src\n' });
+    await moveNote(ctx, { from: 'src.md', to: 'dst.md' });
+    const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    vi.mocked(open).mockImplementation((path, ...rest) =>
+      String(path).includes('src.md') ? Promise.reject(new Error('EIO')) : fs.open(path, ...rest),
+    );
+
+    await expect(undoWrite(ctx, {})).rejects.toThrow('EIO');
+    expect(await disk('dst.md')).toBe('# Src\n');
   });
 
   it('undoes a move journaled before SHA-661 with a raw ./ path', async () => {

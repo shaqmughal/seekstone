@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rename } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { atomicWrite } from '../atomic-write.js';
@@ -92,7 +92,7 @@ export async function moveNote(
   // respelled name that the filesystem folds onto an existing entry becomes
   // that entry's name. Names are matched by directory entry, never by inode,
   // so a hard link stays a note of its own. An exact indexed key costs nothing.
-  const fromKey = await entryKey(ctx, absFrom);
+  const fromKey = await entryKey(ctx, absFrom, '.trash');
   const givenKey = vaultRelative(ctx.vaultRoot, absTo);
   let toKey = givenKey;
   // The existing entry `to` overwrites, if any.
@@ -230,9 +230,18 @@ export async function moveNote(
  * The vault key of an existing file: the exact key when it is indexed (no
  * syscalls), otherwise the directory entry the path lands on.
  */
-async function entryKey(ctx: ServerContext, abs: string): Promise<string> {
+async function entryKey(ctx: ServerContext, abs: string, allow?: '.trash'): Promise<string> {
   const key = vaultRelative(ctx.vaultRoot, abs);
-  return ctx.notes.has(key) ? key : keyOnDisk(ctx.vaultRoot, key);
+  const found = ctx.notes.has(key) ? key : await keyOnDisk(ctx.vaultRoot, key);
+  if (found === key) return key;
+  // foldPath may fold differently from the filesystem: the folded name must be
+  // writable and the file the path opened, or the journal would be wrong.
+  assertWritable(ctx.policy, found, ctx.vaultRoot, allow);
+  const a = await lstat(abs, { bigint: true });
+  const b = await lstat(join(ctx.vaultRoot, found), { bigint: true });
+  if (a.ino !== b.ino || a.dev !== b.dev)
+    throw new Error(`${key} and ${found} are different files`);
+  return found;
 }
 
 /** A move onto the note's own name: nothing changes on disk or in the index. */

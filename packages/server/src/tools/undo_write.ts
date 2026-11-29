@@ -99,6 +99,7 @@ export async function undoWrite(
   // Current state vs. what the journal says the write left behind.
   const current = new Map<string, string | null>();
   const conflicts: UndoConflict[] = [];
+  const renamed = new Set<string>();
   for (const f of entry.files) {
     const abs = resolveVaultPath(ctx, f.path);
     let cur: string | null = null;
@@ -109,7 +110,11 @@ export async function undoWrite(
     }
     // A case rename journals one file under two names. Where the filesystem
     // folds case, the old name still opens the file, but it is gone.
-    if (cur !== null && f.postHash === null && (await renamedAway(ctx, entry, f.path))) cur = null;
+    const newName = cur !== null && f.postHash === null && (await renamedAway(ctx, entry, f.path));
+    if (newName) {
+      cur = null;
+      renamed.add(newName);
+    }
     current.set(f.path, cur);
     const actualHash = cur === null ? null : contentHash(cur);
     if (actualHash !== f.postHash) {
@@ -152,26 +157,31 @@ export async function undoWrite(
   }
   const undoEntry = await txn.commit();
 
-  // Removals first: undoing a case rename deletes the new name before the old
-  // one is written back, and a restored note's inbound refs are read once the
-  // removed note can no longer claim them.
+  // On disk, restores go before removals, so a failure partway never leaves a
+  // moved note at neither name. The new name of a case rename is the one
+  // exception: it is the old name's directory entry, so it goes first.
   const removals = entry.files.filter((f) => preimages.get(f.path) == null);
-  for (const f of removals) {
-    const abs = resolveVaultPath(ctx, f.path);
-    const key = await indexKey(ctx, abs);
-    await rm(abs, { force: true });
-    removeDoc(ctx, key);
-  }
-  for (const f of entry.files) {
-    const pre = preimages.get(f.path) ?? null;
-    if (pre === null) continue;
+  const restores = entry.files.filter((f) => preimages.get(f.path) != null);
+  const removedKeys: string[] = [];
+  for (const f of removals) removedKeys.push(await indexKey(ctx, resolveVaultPath(ctx, f.path)));
+  const remove = (f: { path: string }) => rm(resolveVaultPath(ctx, f.path), { force: true });
+  for (const f of removals) if (renamed.has(f.path)) await remove(f);
+  for (const f of restores) {
     const abs = resolveVaultPath(ctx, f.path);
     await mkdir(dirname(abs), { recursive: true });
-    await atomicWrite(abs, pre);
+    await atomicWrite(abs, preimages.get(f.path) as string);
+  }
+  for (const f of removals) if (!renamed.has(f.path)) await remove(f);
+
+  // In the index, removals go first: a restored note's inbound refs are read
+  // once the removed note can no longer claim them.
+  for (const key of removedKeys) removeDoc(ctx, key);
+  for (const f of restores) {
+    const pre = preimages.get(f.path) as string;
     // A note put back into .trash/ stays out of the index, as the walker
     // and watcher leave it out.
     if (f.path.endsWith('.md') && reservedFolder(f.path, ctx.vaultRoot) === undefined) {
-      const key = await indexKey(ctx, abs);
+      const key = await indexKey(ctx, resolveVaultPath(ctx, f.path));
       // A note back under a key the index doesn't hold or park (the old name
       // of a move) takes its inbound refs from the linking notes' text.
       const relink = !ctx.notes.has(key) && ctx.parkedPaths?.has(key) !== true;
@@ -208,20 +218,20 @@ async function indexKey(ctx: ServerContext, abs: string): Promise<string> {
 }
 
 /**
- * True when `path` is the old name of a case rename in `entry`: another file
- * the entry wrote lands on the same directory entry.
+ * When `path` is the old name of a case rename in `entry`, the new name: the
+ * other file the entry wrote that lands on the same directory entry.
  */
 async function renamedAway(
   ctx: ServerContext,
   entry: JournalEntry,
   path: string,
-): Promise<boolean> {
+): Promise<string | undefined> {
   const key = await indexKey(ctx, resolveVaultPath(ctx, path));
   for (const g of entry.files) {
     if (g.path === path || g.postHash === null) continue;
-    if ((await indexKey(ctx, resolveVaultPath(ctx, g.path))) === key) return true;
+    if ((await indexKey(ctx, resolveVaultPath(ctx, g.path))) === key) return g.path;
   }
-  return false;
+  return undefined;
 }
 
 function evicted(seq: number): Error {
