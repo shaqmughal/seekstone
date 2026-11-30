@@ -106,6 +106,12 @@ export async function moveNote(
       if (givenKey === fromKey) return unmoved(fromKey, raw);
       replacedKey = undefined;
       existingAtTo = null;
+      // One file means one folder: the rename changes only the file name, so
+      // the folder keeps its spelling on disk (`sub/a.md` -> `SUB/A.md` lands
+      // at `sub/A.md`). Vault keys always use `/`.
+      const slash = fromKey.lastIndexOf('/');
+      const name = givenKey.slice(givenKey.lastIndexOf('/') + 1);
+      toKey = slash === -1 ? name : `${fromKey.slice(0, slash + 1)}${name}`;
     } else {
       toKey = replacedKey;
     }

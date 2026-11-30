@@ -1,7 +1,17 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { link, lstat, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import {
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerContext } from '../context.js';
 import { buildIndex } from '../index/build.js';
@@ -32,7 +42,10 @@ let vault: string;
 let ctx: ServerContext;
 
 async function seed(files: Record<string, string>, journal = true): Promise<void> {
-  for (const [path, raw] of Object.entries(files)) await writeFile(join(vault, path), raw, 'utf8');
+  for (const [path, raw] of Object.entries(files)) {
+    await mkdir(dirname(join(vault, path)), { recursive: true });
+    await writeFile(join(vault, path), raw, 'utf8');
+  }
   const built = await buildIndex(vault);
   ctx = {
     vaultRoot: vault,
@@ -128,6 +141,35 @@ describe('move_note keys (SHA-661)', () => {
     // Undoing the undo renames it again.
     await undoWrite(ctx, { seq: undone.undoSeq });
     expect(await readdir(vault)).toContain('Note.md');
+    await expectIndexMatchesFreshBuild();
+  });
+
+  it('keys a case rename through a respelled folder by the folder on disk', async () => {
+    await seed({ 'sub/a.md': '# A\n', 'ref.md': 'See [[sub/a]].\n' });
+
+    const result = await moveNote(ctx, { from: 'sub/a.md', to: 'SUB/A.md', overwrite: true });
+    // A case-folding filesystem renames the file inside the existing `sub/`;
+    // elsewhere `SUB/` is a new folder.
+    const moved = caseInsensitiveFs ? 'sub/A.md' : 'SUB/A.md';
+    expect(result.to).toBe(moved);
+    await expectIndexMatchesFreshBuild();
+
+    // The next move finds the note under its real key and rewrites the link.
+    await moveNote(ctx, { from: moved, to: 'c.md' });
+    expect(await disk('ref.md')).toBe('See [[c]].\n');
+    await expectIndexMatchesFreshBuild();
+
+    await undoWrite(ctx, {});
+    await undoWrite(ctx, {});
+    expect(await disk('sub/a.md')).toBe('# A\n');
+    await expectIndexMatchesFreshBuild();
+  });
+
+  it('undo of a move without link rewrites brings back the backlink', async () => {
+    await seed({ 'a.md': '# A\n', 'ref.md': 'See [[a]].\n' });
+    await moveNote(ctx, { from: 'a.md', to: 'b.md', rewriteLinks: false });
+    await undoWrite(ctx, {});
+    expect((ctx.backlinks.get('a.md') ?? []).map((r) => r.path)).toEqual(['ref.md']);
     await expectIndexMatchesFreshBuild();
   });
 
