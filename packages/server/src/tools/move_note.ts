@@ -112,6 +112,10 @@ export async function moveNote(
       const slash = fromKey.lastIndexOf('/');
       const name = givenKey.slice(givenKey.lastIndexOf('/') + 1);
       toKey = slash === -1 ? name : `${fromKey.slice(0, slash + 1)}${name}`;
+      // Only the folder was respelled: the name on disk doesn't change.
+      if (toKey === fromKey) return unmoved(fromKey, raw);
+      // The combined key is the name written, so the policy checks it too.
+      assertWritable(ctx.policy, toKey, ctx.vaultRoot);
     } else {
       toKey = replacedKey;
     }

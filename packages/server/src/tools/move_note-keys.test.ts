@@ -173,6 +173,21 @@ describe('move_note keys (SHA-661)', () => {
     await expectIndexMatchesFreshBuild();
   });
 
+  it('a move that respells only the folder changes nothing, and undo keeps the note', async () => {
+    await seed({ 'sub/a.md': '# A\n', 'ref.md': 'See [[sub/a]].\n' });
+    const result = await moveNote(ctx, { from: 'sub/a.md', to: 'SUB/a.md', overwrite: true });
+    if (caseInsensitiveFs) {
+      // Same file, same name: a folder's case isn't move_note's to change.
+      expect(result).toMatchObject({ from: 'sub/a.md', to: 'sub/a.md', notesRewritten: 0 });
+      expect(listWrites(ctx, {}).total).toBe(0);
+    } else {
+      expect(result.to).toBe('SUB/a.md');
+      await undoWrite(ctx, { force: true });
+    }
+    expect(await disk('sub/a.md')).toBe('# A\n');
+    await expectIndexMatchesFreshBuild();
+  });
+
   it('a move onto its own name changes nothing', async () => {
     await seed({ 'same.md': '# Same\n' });
     const result = await moveNote(ctx, { from: 'same.md', to: './same.md', overwrite: true });
