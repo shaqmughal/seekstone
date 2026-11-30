@@ -105,6 +105,13 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: node scripts/check-docs-sync.mjs
 
+      # Guard: every mermaid diagram in the tracked Markdown parses. GitHub shows
+      # an error box for one that doesn't, and docs/ARCHITECTURE.md shipped two
+      # that way (SHA-692). Parser only, no browser. Runs once (Linux).
+      - name: mermaid diagrams parse
+        if: matrix.os == 'ubuntu-latest'
+        run: node scripts/check-mermaid.mjs
+
       # Guard: every `with:` input in .github/workflows must be declared by the
       # pinned action's action.yml. release.yml never runs on a PR, so an action
       # major that renames inputs would otherwise merge green and break the next
