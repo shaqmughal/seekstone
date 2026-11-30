@@ -173,6 +173,21 @@ describe('move_note keys (SHA-661)', () => {
     await expectIndexMatchesFreshBuild();
   });
 
+  it('refuses a case rename whose combined key the write policy excludes', async () => {
+    await seed({ 'sub/a.md': '# A\n' });
+    // Both given spellings are allowed; the name written (`sub/A.md`) is not.
+    ctx.policy = { readOnly: false, writeGlobs: ['sub/a.md', 'SUB/A.md'] };
+    const move = moveNote(ctx, { from: 'sub/a.md', to: 'SUB/A.md', overwrite: true });
+    if (caseInsensitiveFs) {
+      await expect(move).rejects.toThrow('"sub/A.md" is outside SEEKSTONE_WRITE_PATHS');
+      expect(await readdir(join(vault, 'sub'))).toEqual(['a.md']);
+      expect(listWrites(ctx, {}).total).toBe(0);
+    } else {
+      // `SUB/A.md` is a new file in a new folder here, and the policy allows it.
+      await expect(move).resolves.toMatchObject({ to: 'SUB/A.md' });
+    }
+  });
+
   it('a move that respells only the folder changes nothing, and undo keeps the note', async () => {
     await seed({ 'sub/a.md': '# A\n', 'ref.md': 'See [[sub/a]].\n' });
     const result = await moveNote(ctx, { from: 'sub/a.md', to: 'SUB/a.md', overwrite: true });
