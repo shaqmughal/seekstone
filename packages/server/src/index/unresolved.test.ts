@@ -65,15 +65,16 @@ const rowsFor = (target: string) => listUnresolved(ctx).filter((r) => r.target =
 const key = (r: UnresolvedRow) => `${r.path}\0${r.line}\0${r.target}`;
 
 afterEach(async () => {
+  // Copying and deleting vault-1k's 1k+ files is slow on Windows runners.
   await rm(vault, { recursive: true, force: true });
-});
+}, 60_000);
 
 describe('listUnresolved on vault-1k', () => {
   beforeEach(async () => {
     vault = await mkdtemp(join(tmpdir(), 'seekstone-unresolved-'));
     await cp(FIXTURE, vault, { recursive: true });
     ctx = await freshCtx(vault);
-  });
+  }, 60_000);
 
   it('equals a brute-force scan after the boot build and after each write', async () => {
     const check = (step: string) => expect(listUnresolved(ctx), step).toEqual(bruteForce(ctx));
@@ -183,6 +184,24 @@ describe('listUnresolved on a small vault', () => {
     expect(ctx.backlinks.get('b/Dup.md')?.map((r) => r.path)).toEqual(['C.md']);
     await deleteNote(ctx, { path: 'b/Dup.md' });
     expect(ctx.unresolved.has('C.md')).toBe(true);
+    expect(listUnresolved(ctx)).toEqual(bruteForce(ctx));
+  });
+
+  it('a move leaves no ref on a note a link fell back to mid-move', async () => {
+    await mkdir(join(vault, 'a'));
+    await mkdir(join(vault, 'm'));
+    await writeFile(join(vault, 'a', 'Dup.md'), 'moved\n');
+    await writeFile(join(vault, 'm', 'Dup.md'), '---\naliases: [Nick]\n---\n');
+    await writeFile(join(vault, 'C.md'), '[[Dup]]\n');
+    await writeFile(join(vault, 'D.md'), '[[Nick]]\n');
+    ctx = await freshCtx(vault);
+    // b/Dup.md sorts before m/Dup.md, so [[Dup]] still resolves to the moved note.
+    await moveNote(ctx, { from: 'a/Dup.md', to: 'b/Dup.md', rewriteLinks: false });
+    expect(ctx.backlinks.get('b/Dup.md')?.map((r) => r.path)).toEqual(['C.md']);
+    expect(ctx.backlinks.get('m/Dup.md')?.map((r) => r.path)).toEqual(['D.md']);
+    // Overwriting m/Dup.md drops its alias, so D.md's [[Nick]] breaks.
+    await moveNote(ctx, { from: 'b/Dup.md', to: 'm/Dup.md', overwrite: true, rewriteLinks: false });
+    expect(listUnresolved(ctx).map((r) => [r.path, r.target])).toContainEqual(['D.md', 'Nick']);
     expect(listUnresolved(ctx)).toEqual(bruteForce(ctx));
   });
 

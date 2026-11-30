@@ -176,12 +176,14 @@ export async function moveNote(
   // Index under the name now on disk: APFS keeps the replaced spelling, NTFS
   // takes `to`'s. keyOnDisk doesn't throw, so it can't fail a finished move.
   const destKey = replacedKey === toKey ? toKey : await keyOnDisk(ctx.vaultRoot, toKey);
+  const replacedLinkers = existingAtTo === null ? [] : [...(ctx.backlinks.get(replacedKey) ?? [])];
   removeDoc(ctx, replacedKey, { parkInbound: false });
   if (upsertDoc(ctx, buildDoc(destKey, raw))) addNoteBacklinks(ctx, destKey, raw);
 
   // One resolution snapshot for both loops below: they change note content
   // but never which paths exist or their aliases.
-  const maps = rewrites.length + linkers.length > 0 ? buildResolveMaps(ctx.notes) : undefined;
+  const relink = [...linkers, ...replacedLinkers];
+  const maps = rewrites.length + relink.length > 0 ? buildResolveMaps(ctx.notes) : undefined;
 
   let notesRewritten = 0;
   let linksRewritten = 0;
@@ -206,11 +208,13 @@ export async function moveNote(
 
   // Notes that linked to the old path but weren't rewritten (rewriteLinks:
   // false, or outside the write scope) may still resolve to the new path, by
-  // basename for example. Re-register them before dropping the old key.
+  // basename for example. So may the replaced note's linkers. Re-register them
+  // before dropping the old key.
   const rewritten = new Set(rewrites.map((r) => r.path));
-  for (const ref of linkers) {
+  for (const ref of relink) {
     const doc = ctx.notes.get(ref.path);
     if (doc === undefined || rewritten.has(ref.path)) continue;
+    rewritten.add(ref.path);
     removeNoteBacklinks(ctx, ref.path, maps);
     addNoteBacklinks(ctx, ref.path, doc.raw, maps);
   }

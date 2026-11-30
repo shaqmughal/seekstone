@@ -100,10 +100,9 @@ export function removeDoc(
   bumpGeneration(ctx);
   ctx.index.discard(path);
   ctx.notes.delete(path);
-  // Links to the note now resolve to nothing or to another note with the same
-  // name, so each linker is re-registered against the index as it is now: its
-  // unresolved list and the fallback note's refs. Its refs under this path
-  // stay, since the re-read resolves nothing to it.
+  if (opts.parkInbound === false) return;
+  // Links to the note now resolve to nothing or to a same-named note, so
+  // re-register each linker: its unresolved list and the fallback's refs.
   const linkers = ctx.backlinks.get(path)?.map((r) => r.path) ?? [];
   const maps = linkers.length > 0 ? cachedResolveMaps(ctx) : undefined;
   for (const src of linkers) {
@@ -112,7 +111,6 @@ export function removeDoc(
     removeNoteBacklinks(ctx, src, maps);
     addNoteBacklinks(ctx, src, doc.raw, maps);
   }
-  if (opts.parkInbound === false) return;
   // Parked even with no inbound refs: a link added while the note is gone
   // must count when it comes back. The refs are re-read then, not kept.
   ctx.backlinks.delete(path);

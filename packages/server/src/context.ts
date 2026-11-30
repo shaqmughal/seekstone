@@ -45,12 +45,7 @@ export interface ServerContext {
    * `![[diagram.png]]`. Built from the boot walk; the watcher adds and removes.
    */
   attachments: AttachmentIndex;
-  /**
-   * Links that resolved to nothing when their note was last indexed, keyed by
-   * source note path, in the order they appear. Built at boot and kept by the
-   * index/backlinks.ts helpers and removeDoc. An entry can go stale when a
-   * note or attachment it names appears later; listUnresolved re-checks.
-   */
+  /** Links unresolved when their note was last indexed, by source path (listUnresolved re-checks). */
   unresolved: Map<string, UnresolvedRef[]>;
   /**
    * Paths removeDoc took out of the index, along with their inbound refs. If

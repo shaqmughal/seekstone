@@ -3,17 +3,14 @@ import type { ServerContext, UnresolvedRef } from '../context.js';
 import { cachedResolveMaps } from './generation.js';
 import { resolveAttachment, resolveLink } from './resolve.js';
 
-// Unresolved links (SHA-675). The index build and the index/backlinks.ts
-// helpers record them as they resolve links, so reading them never scans the vault.
 export interface UnresolvedRow extends UnresolvedRef {
   /** Vault-relative path of the note that contains the link. */
   path: string;
 }
 
 /**
- * Append `link` to a note's unresolved list, creating the list on first use.
- * The same target twice on one line is recorded once. extractLinksWithLines
- * returns a line's links together, so only the tail on that line is checked.
+ * Append `link` to a note's unresolved list, once per target per line. A
+ * line's links arrive together, so only the tail on that line is checked.
  */
 export function recordUnresolved(
   list: UnresolvedRef[] | undefined,

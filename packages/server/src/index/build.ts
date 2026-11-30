@@ -133,8 +133,7 @@ export interface NoteFile {
  * index and backlinks. Notes are indexed in path order, so the same vault
  * always builds the same index, whatever order the file reads finished in
  * (SHA-532). Pure CPU work, which is what the CodSpeed bench measures.
- * A link that matches no note and nothing in `attachments` is recorded as
- * unresolved.
+ * Links matching no note and no attachment are recorded as unresolved.
  */
 export function indexNotes(
   files: NoteFile[],
