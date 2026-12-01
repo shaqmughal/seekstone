@@ -210,7 +210,7 @@ Tickets run one after another, each as its own `factory.yml` run, and the job wa
 | `work` | Claude Code token only | Runs the playbook as its own user, in a sandbox (see below). No Linear key, no write token, no network, no `git push`. Its only output is an artifact with `pr.md` or `blocked.md` and a git bundle. The transcript is kept as an artifact for 14 days. |
 | `local-review` | CodeRabbit key | Runs the CodeRabbit CLI on the agent's branch and adds the result to `pr.md`. Runs no agent and no code from the branch. |
 | `review-fix` | Claude Code token only | The agent's pass over the local review's findings, with the same limits as `work`. |
-| `deliver` | Linear key, factory app token | Pushes the branch and opens a draft PR as the factory GitHub App (on a fix run, pushes to the PR branch), or comments the agent's questions on the ticket and moves it to Blocked. |
+| `deliver` | Linear key, factory app token, maintainer PR token | Pushes the branch as the factory GitHub App and opens a draft PR with the maintainer's token (on a fix run, pushes to the PR branch), or comments the agent's questions on the ticket and moves it to Blocked. |
 
 ### Keeping the token from the agent
 
@@ -254,7 +254,8 @@ The next new run of that ticket starts from its newest saved branch, with `main`
 
 ### Setup
 
-- A `factory` environment, limited to `main`, with secrets `CLAUDE_CODE_OAUTH_TOKEN`, `LINEAR_API_KEY`, `FACTORY_APP_PRIVATE_KEY` and `CODERABBIT_API_KEY` (a CodeRabbit API key; without it the local review is skipped).
-- Repo variables `FACTORY_APP_CLIENT_ID` and `FACTORY_APP_SLUG` for the factory GitHub App, which has contents and pull-request read/write on this repo only. PRs are opened as the App because PRs opened with the default token don't trigger CI.
+- A `factory` environment, limited to `main`, with secrets `CLAUDE_CODE_OAUTH_TOKEN`, `LINEAR_API_KEY`, `FACTORY_APP_PRIVATE_KEY`, `CODERABBIT_API_KEY` (a CodeRabbit API key; without it the local review is skipped) and `FACTORY_PR_TOKEN`.
+- Repo variables `FACTORY_APP_CLIENT_ID` and `FACTORY_APP_SLUG` for the factory GitHub App, which has contents and pull-request read/write on this repo only. The App pushes branches, posts the follow-up markers and marks PRs ready, because pushes made with the default token don't trigger CI.
+- `FACTORY_PR_TOKEN`: a fine-grained token from the maintainer's account, for this repo only, with Pull requests read and write. The deliver job uses it for one call, opening the PR, so the PR's author is the maintainer. CodeRabbit's open-source plan skips PRs authored by a bot without a paid review seat (SHA-697). The token expires after at most a year. When it does, deliver fails with "FACTORY_PR_TOKEN is not set" or a 401 and the branch is pushed with no PR: regenerate the token, update the secret, and re-run the failed job.
 - The repo variable `FACTORY_ENABLED`.
 - In Linear: the `factory` label, the Todo, In Progress and Blocked statuses, and the "Factory Ticket" template (SHA-514).

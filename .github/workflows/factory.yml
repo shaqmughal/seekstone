@@ -19,8 +19,8 @@ name: Factory
 #   review-fix    when the local review found anything at Minor or above: one
 #            more agent pass with local-review.md, then the outcome replaces
 #            the work job's.
-#   deliver  holds the Linear key and the factory app token. New run: pushes
-#            the branch and opens a draft PR. Fix run: pushes to the PR branch
+#   deliver  holds the Linear key, the factory app token and the maintainer's
+#            PR token. New run: pushes the branch and opens a draft PR. Fix run: pushes to the PR branch
 #            and updates the description. Or comments and moves the ticket to
 #            Blocked. Review round: also posts the agent's replies on
 #            CodeRabbit's threads, posts the done marker and asks
@@ -1005,9 +1005,10 @@ jobs:
             fi
           done
 
-      # PRs opened with the default token don't trigger CI, so the factory
-      # pushes and opens PRs as its own GitHub App (contents and pull
-      # requests only; it can't change workflows).
+      # Pushes made with the default token don't trigger CI, so the factory
+      # pushes and updates PRs as its own GitHub App (contents and pull
+      # requests only; it can't change workflows). The PR itself is opened
+      # with FACTORY_PR_TOKEN (see the step below).
       - name: Mint factory app token
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -1132,6 +1133,8 @@ jobs:
           FIX_PR: ${{ inputs.pr }}
           FACTORY_DIR: ${{ runner.temp }}/factory
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          # The maintainer's token, used only to open the PR (SHA-697).
+          PR_TOKEN: ${{ secrets.FACTORY_PR_TOKEN }}
         run: |
           # No bundle only on a review round that just replied.
           if [ -f "$FACTORY_DIR/work.bundle" ]; then
@@ -1150,9 +1153,13 @@ jobs:
           else
             # A draft until the required checks pass; factory-followup.yml
             # then marks it ready, which moves the ticket to In Review.
-            gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$BRANCH" \
-              --title "$title" --body-file "$FACTORY_DIR/body.md" \
-              --label "$PR_LABELS" --reviewer "$GITHUB_REPOSITORY_OWNER"
+            # Opened with the maintainer's token: CodeRabbit skips PRs whose
+            # author is a bot without a paid review seat (SHA-697). Everything
+            # else stays on the app token. No --reviewer: GitHub won't request
+            # a review from the PR's own author.
+            : "${PR_TOKEN:?FACTORY_PR_TOKEN is not set. Factory PRs need it so CodeRabbit reviews them (docs/QUALITY-GATES.md, Setup)}"
+            GH_TOKEN="$PR_TOKEN" gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$BRANCH" \
+              --title "$title" --body-file "$FACTORY_DIR/body.md" --label "$PR_LABELS"
           fi
 
       # After the push, so the follow-up never sees the done marker on the
