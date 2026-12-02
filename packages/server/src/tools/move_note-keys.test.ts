@@ -54,6 +54,7 @@ async function seed(files: Record<string, string>, journal = true): Promise<void
     generation: 0,
     backlinks: built.backlinks,
     attachments: built.attachments,
+    unresolved: built.unresolved,
     policy: PERMISSIVE_POLICY,
   };
   if (journal) ctx.journal = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 1e6 });
