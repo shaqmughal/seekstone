@@ -293,6 +293,25 @@ describe('move_note keys (SHA-661)', () => {
     await expectIndexMatchesFreshBuild();
   });
 
+  it('undoing the undo of a self-move journaled before SHA-661 keeps the note', async () => {
+    const raw = '# Same\n';
+    await seed({ 'same.md': raw });
+    // The old move_note journaled a self-move as two rows for one file.
+    const txn = ctx.journal?.begin('move_note');
+    await txn?.add('./same.md', raw, null);
+    await txn?.add('same.md', raw, raw);
+    await txn?.commit();
+    await seed({});
+
+    const first = await undoWrite(ctx, {});
+    expect(await disk('same.md')).toBe(raw);
+    // Undoing the undo restores same.md and removes ./same.md: one file.
+    await undoWrite(ctx, { seq: first.undoSeq });
+
+    expect(await disk('same.md')).toBe(raw);
+    await expectIndexMatchesFreshBuild();
+  });
+
   it('a plain move resolves its keys without lstat or readdir', async () => {
     await seed({ 'plain.md': '# Plain\n', 'ref.md': 'See [[plain]].\n' }, false);
     vi.mocked(lstat).mockClear();
