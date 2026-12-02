@@ -25,6 +25,7 @@ import { scopeWarnings } from './scope-warnings.js';
 import { materializeBundledModel } from './semantic/bundled-model.js';
 import { resolveSemanticConfig } from './semantic/config.js';
 import { Semantic } from './semantic/state.js';
+import { clientName, SESSION_ID } from './session.js';
 import { HISTORY_OFF_MESSAGE, historyCrossesLink } from './symlinks.js';
 import { visibleTools } from './tool-list.js';
 import { startWatcher } from './watcher.js';
@@ -128,7 +129,7 @@ if (historyLinked) {
   log.error(HISTORY_OFF_MESSAGE);
 } else if (journalCfg && !policy.readOnly) {
   try {
-    ctx.journal = await Journal.open(vaultRoot, journalCfg, { log });
+    ctx.journal = await Journal.open(vaultRoot, journalCfg, { log, session: SESSION_ID });
     log.info('write journal ready', {
       entries: ctx.journal.list({ limit: 1 }).total,
       maxBytes: journalCfg.maxBytes,
@@ -148,7 +149,7 @@ if (historyLinked) {
 const auditCfg = resolveAuditConfig(process.env);
 if (auditCfg) {
   try {
-    ctx.audit = AuditLog.open(auditCfg);
+    ctx.audit = AuditLog.open(auditCfg, { session: SESSION_ID });
     log.info('audit log ready', { file: auditCfg.path, maxBytes: auditCfg.maxBytes });
   } catch (err) {
     log.error(
@@ -197,6 +198,14 @@ const server = new Server(
   { name: 'seekstone', version: VERSION },
   { capabilities: { tools: {} }, instructions },
 );
+
+// Journal rows and audit records name the client from here on; before the
+// handshake completes, and for a client that sent no name, it is null.
+server.oninitialized = () => {
+  const client = clientName(server.getClientVersion());
+  ctx.journal?.setClient(client);
+  ctx.audit?.setClient(client);
+};
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: visibleTools(ctx.policy),

@@ -234,6 +234,8 @@ describe('Journal shared by two processes', () => {
       ts: new Date().toISOString(),
       tool: 'b',
       files: [{ path: 'b.md', preHash: contentHash('b1'), postHash: contentHash('b2') }],
+      session: b.session,
+      client: null,
     })}\n`;
     await appendFile(hist('manifest.jsonl'), 'x'.repeat(Buffer.byteLength(row)));
     expect(await a.refresh()).toBe(true); // A now records the torn tail
