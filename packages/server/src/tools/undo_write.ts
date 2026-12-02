@@ -162,34 +162,33 @@ export async function undoWrite(
   // exception: it is the old name's directory entry, so it goes first.
   const removals = entry.files.filter((f) => preimages.get(f.path) == null);
   const restores = entry.files.filter((f) => preimages.get(f.path) != null);
-  const removedKeys = new Map<string, string>();
-  for (const f of removals)
-    removedKeys.set(f.path, await indexKey(ctx, resolveVaultPath(ctx, f.path)));
+  const removedKeys: string[] = [];
+  for (const f of removals) removedKeys.push(await indexKey(ctx, resolveVaultPath(ctx, f.path)));
   const remove = (f: { path: string }) => rm(resolveVaultPath(ctx, f.path), { force: true });
   for (const f of removals) if (renamed.has(f.path)) await remove(f);
-  const restoredIds = new Set<string>();
+  const restored = new Set<string>();
   for (const f of restores) {
     const abs = resolveVaultPath(ctx, f.path);
     await mkdir(dirname(abs), { recursive: true });
     await atomicWrite(abs, preimages.get(f.path) as string);
     const id = await fileId(abs);
-    if (id !== undefined) restoredIds.add(id);
+    if (id !== undefined) restored.add(`${id}\0${await indexKey(ctx, abs)}`);
   }
   for (const f of removals) {
     if (renamed.has(f.path)) continue;
     // An entry journaled before SHA-661 can name one file twice (`./x.md`
     // removed, `x.md` restored). Removing it would delete what was restored.
-    const id = await fileId(resolveVaultPath(ctx, f.path));
-    if (id !== undefined && restoredIds.has(id)) {
-      removedKeys.delete(f.path);
-      continue;
-    }
+    // Same file and same key, so a filesystem that reports inode 0 for every
+    // file can't make two notes look like one.
+    const abs = resolveVaultPath(ctx, f.path);
+    const id = await fileId(abs);
+    if (id !== undefined && restored.has(`${id}\0${await indexKey(ctx, abs)}`)) continue;
     await remove(f);
   }
 
   // In the index, removals go first: a restored note's inbound refs are read
   // once the removed note can no longer claim them.
-  for (const key of removedKeys.values()) removeDoc(ctx, key);
+  for (const key of removedKeys) removeDoc(ctx, key);
   for (const f of restores) {
     const pre = preimages.get(f.path) as string;
     // A note put back into .trash/ stays out of the index, as the walker

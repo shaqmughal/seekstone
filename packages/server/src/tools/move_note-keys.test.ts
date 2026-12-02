@@ -312,6 +312,28 @@ describe('move_note keys (SHA-661)', () => {
     await expectIndexMatchesFreshBuild();
   });
 
+  it('undo removes the new name on a filesystem that reports inode 0 for every file', async () => {
+    await seed({ 'src.md': '# Src\n' });
+    await moveNote(ctx, { from: 'src.md', to: 'dst.md' });
+    const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    // FAT, exFAT and some network mounts: every file looks like inode 0.
+    vi.mocked(lstat).mockImplementation((async (path: string, opts?: { bigint?: boolean }) => {
+      const st = await fs.lstat(path, opts as { bigint: true });
+      return opts?.bigint
+        ? Object.assign(Object.create(Object.getPrototypeOf(st)), st, { ino: 0n })
+        : st;
+    }) as typeof lstat);
+    try {
+      await undoWrite(ctx, {});
+    } finally {
+      vi.mocked(lstat).mockImplementation(fs.lstat as typeof lstat);
+    }
+
+    expect(await disk('src.md')).toBe('# Src\n');
+    await expect(lstat(join(vault, 'dst.md'))).rejects.toThrow();
+    await expectIndexMatchesFreshBuild();
+  });
+
   it('a plain move resolves its keys without lstat or readdir', async () => {
     await seed({ 'plain.md': '# Plain\n', 'ref.md': 'See [[plain]].\n' }, false);
     vi.mocked(lstat).mockClear();
