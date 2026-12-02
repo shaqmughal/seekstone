@@ -1,5 +1,16 @@
 # seekstone
 
+## 0.28.2
+
+### Patch Changes
+
+- c882d9b: When two notes share a name and one is deleted, `get_backlinks` on the other now lists the notes whose links fall back to it, instead of missing them until the server restarts.
+- e72a282: On Linux, a note write into a folder whose entry is already on disk now survives a power cut once it reports success, as far as a plain fsync allows: the folder is fsynced after the write's rename. While history is on, so does the pre-image blob that lets you undo the write. With `SEEKSTONE_HISTORY=0`, or when history is turned off at startup, writes have no pre-image to keep. Three gaps remain. A write that creates a new folder doesn't fsync that folder's parent, so a power cut can lose the new folder and every note written into it until the parent reaches disk. `move_note` and `delete_note`'s move to `.trash/` rename without a folder fsync, so a power cut can bring the note back at its old path. The history folders and the history manifest aren't folder-synced when they are first created, so a power cut soon after a vault's first journaled write can keep the note and lose its undo history. If the folder fsync fails, the write still succeeds without this guarantee. macOS and Windows are unchanged: on macOS a folder fsync measured about 5 ms per write on APFS, and plain fsync there doesn't flush the drive's cache anyway.
+- 0eeee80: A process that abandons a stalled journal lock now removes it, so other Seekstone processes don't wait on it.
+- 670d4f0: On Windows, a server that shares a vault's write history with another server process now sees that process's writes in `list_writes` after it compacts the history file, instead of showing a stale list.
+- 39b6966: When a write fails because its history entry couldn't be saved, the entry's number is now kept by a placeholder row instead of being reused, so an `undo_write` from another server sharing the vault can't revert a different write by mistake. `undo_write` on that number now says there is nothing to undo.
+- 22d3ace: `move_note` now records paths as the vault spells them: moving to `./dst.md` writes `[[dst]]` into linking notes and journals `dst.md`. Undoing a case-only rename (`note.md` to `Note.md`) works and brings back the note's backlinks, and a hard link to the destination gets its links rewritten.
+
 ## 0.28.1
 
 ### Patch Changes
