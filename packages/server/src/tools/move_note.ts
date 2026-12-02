@@ -183,14 +183,12 @@ export async function moveNote(
   // first, while that entry is still readable. Inbound refs stay under the
   // old key until the linkers are re-registered below, so they aren't parked.
   removeDoc(ctx, fromKey, { parkInbound: false });
-  const replacedLinkers =
-    replacedKey === undefined ? [] : [...(ctx.backlinks.get(replacedKey) ?? [])];
+  const relink = [...linkers, ...((replacedKey && ctx.backlinks.get(replacedKey)) || [])];
   if (replacedKey !== undefined) removeDoc(ctx, replacedKey, { parkInbound: false });
   if (upsertDoc(ctx, buildDoc(toKey, raw))) addNoteBacklinks(ctx, toKey, raw);
 
   // One resolution snapshot for both loops below: they change note content
   // but never which paths exist or their aliases.
-  const relink = [...linkers, ...replacedLinkers];
   const maps = rewrites.length + relink.length > 0 ? buildResolveMaps(ctx.notes) : undefined;
 
   let notesRewritten = 0;
