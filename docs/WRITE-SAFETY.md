@@ -395,10 +395,16 @@ can make one. `.seekstone/` is excluded from indexing and search like
 holds `.seekstone/history/manifest.lock`, and a waiting process removes that
 lock only when its owner's pid on the same host has exited (or, where that
 can't be checked, when the lock file is over 30 seconds old). A live owner
-keeps the lock however long it pauses. Two limits follow: if a crashed lock
+keeps the lock however long it pauses. Three limits follow: if a crashed lock
 holder's pid is reused by another process, writes fail after 60 seconds with an
-error that names the lock file; and a lock held from another host is reclaimed
-after 30 seconds, even if its owner is only paused. Before deleting the lock
+error that names the lock file; a lock held from another host is reclaimed
+after 30 seconds, even if its owner is only paused; and if the system clock
+steps forward by 30 seconds or more while a process is between creating the
+lock file and writing its token, another process can treat the lock as stale
+and take it, and both may commit at once. Closing that last gap would take an
+extra file and a `link()` call on every write, and `link()` doesn't work on
+FAT or exFAT, so it is left open: such a clock step is rare, and the window is
+one create and one write long. Before deleting the lock
 file by hand, stop every seekstone server that shares the vault: a server that
 is still running may have taken the lock again in the meantime. This
 complements git and Obsidian's File Recovery — it is the recovery path the
