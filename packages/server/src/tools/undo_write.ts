@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { atomicWrite } from '../atomic-write.js';
 import { contentHash } from '../content-hash.js';
 import type { ServerContext } from '../context.js';
-import { addNoteBacklinks, removeNoteBacklinks } from '../index/backlinks.js';
+import { addNoteBacklinks, removeNoteBacklinks, restoreInboundRefs } from '../index/backlinks.js';
 import { buildDoc, removeDoc, upsertDoc } from '../index/doc.js';
 import { isVoid, type JournalEntry } from '../journal.js';
 import { assertWritable, isReadable, reservedFolder } from '../policy.js';
@@ -99,6 +99,7 @@ export async function undoWrite(
   // Current state vs. what the journal says the write left behind.
   const current = new Map<string, string | null>();
   const conflicts: UndoConflict[] = [];
+  const renamed = new Set<string>();
   for (const f of entry.files) {
     const abs = resolveVaultPath(ctx, f.path);
     let cur: string | null = null;
@@ -106,6 +107,13 @@ export async function undoWrite(
       cur = await readFile(abs, 'utf8');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    // A case rename journals one file under two names. Where the filesystem
+    // folds case, the old name still opens the file, but it is gone.
+    const newName = cur !== null && f.postHash === null && (await renamedAway(ctx, entry, f.path));
+    if (newName) {
+      cur = null;
+      renamed.add(newName);
     }
     current.set(f.path, cur);
     const actualHash = cur === null ? null : contentHash(cur);
@@ -149,26 +157,52 @@ export async function undoWrite(
   }
   const undoEntry = await txn.commit();
 
-  const restored: UndoWriteResult['restored'] = [];
-  for (const f of entry.files) {
+  // On disk, restores go before removals, so a failure partway never leaves a
+  // moved note at neither name. The new name of a case rename is the one
+  // exception: it is the old name's directory entry, so it goes first.
+  const removals = entry.files.filter((f) => preimages.get(f.path) == null);
+  const restores = entry.files.filter((f) => preimages.get(f.path) != null);
+  const removedKeys: string[] = [];
+  for (const f of removals) removedKeys.push(await indexKey(ctx, resolveVaultPath(ctx, f.path)));
+  const remove = (f: { path: string }) => rm(resolveVaultPath(ctx, f.path), { force: true });
+  for (const f of removals) if (renamed.has(f.path)) await remove(f);
+  const restored = new Set<string>();
+  for (const f of restores) {
     const abs = resolveVaultPath(ctx, f.path);
-    const pre = preimages.get(f.path) ?? null;
-    if (pre === null) {
-      const key = await indexKey(ctx, abs);
-      await rm(abs, { force: true });
-      removeDoc(ctx, key);
-      restored.push({ path: f.path, restoredHash: null });
-    } else {
-      await mkdir(dirname(abs), { recursive: true });
-      await atomicWrite(abs, pre);
-      // A note put back into .trash/ stays out of the index, as the walker
-      // and watcher leave it out.
-      if (f.path.endsWith('.md') && reservedFolder(f.path, ctx.vaultRoot) === undefined) {
-        const key = await indexKey(ctx, abs);
-        removeNoteBacklinks(ctx, key);
-        if (upsertDoc(ctx, buildDoc(key, pre))) addNoteBacklinks(ctx, key, pre);
+    await mkdir(dirname(abs), { recursive: true });
+    await atomicWrite(abs, preimages.get(f.path) as string);
+    const id = await fileId(abs);
+    if (id !== undefined) restored.add(`${id}\0${await indexKey(ctx, abs)}`);
+  }
+  for (const f of removals) {
+    if (renamed.has(f.path)) continue;
+    // An entry journaled before SHA-661 can name one file twice (`./x.md`
+    // removed, `x.md` restored). Removing it would delete what was restored.
+    // Same file and same key, so a filesystem that reports inode 0 for every
+    // file can't make two notes look like one.
+    const abs = resolveVaultPath(ctx, f.path);
+    const id = await fileId(abs);
+    if (id !== undefined && restored.has(`${id}\0${await indexKey(ctx, abs)}`)) continue;
+    await remove(f);
+  }
+
+  // In the index, removals go first: a restored note's inbound refs are read
+  // once the removed note can no longer claim them.
+  for (const key of removedKeys) removeDoc(ctx, key);
+  for (const f of restores) {
+    const pre = preimages.get(f.path) as string;
+    // A note put back into .trash/ stays out of the index, as the walker
+    // and watcher leave it out.
+    if (f.path.endsWith('.md') && reservedFolder(f.path, ctx.vaultRoot) === undefined) {
+      const key = await indexKey(ctx, resolveVaultPath(ctx, f.path));
+      // A note back under a key the index doesn't hold or park (the old name
+      // of a move) takes its inbound refs from the linking notes' text.
+      const relink = !ctx.notes.has(key) && ctx.parkedPaths?.has(key) !== true;
+      removeNoteBacklinks(ctx, key);
+      if (upsertDoc(ctx, buildDoc(key, pre))) {
+        if (relink) restoreInboundRefs(ctx.backlinks, ctx.notes, key);
+        addNoteBacklinks(ctx, key, pre);
       }
-      restored.push({ path: f.path, restoredHash: contentHash(pre) });
     }
   }
 
@@ -176,10 +210,19 @@ export async function undoWrite(
     seq: entry.seq,
     undoSeq: undoEntry.seq,
     tool: entry.tool,
-    restored,
+    restored: entry.files.map((f) => {
+      const pre = preimages.get(f.path) ?? null;
+      return { path: f.path, restoredHash: pre === null ? null : contentHash(pre) };
+    }),
   };
   if (conflicts.length > 0) result.overrode = conflicts;
   return result;
+}
+
+/** A file's identity (device and inode), or undefined when nothing is there. */
+async function fileId(abs: string): Promise<string | undefined> {
+  const st = await lstat(abs, { bigint: true }).catch(() => undefined);
+  return st === undefined ? undefined : `${st.dev}:${st.ino}`;
 }
 
 /**
@@ -191,6 +234,23 @@ async function indexKey(ctx: ServerContext, abs: string): Promise<string> {
   if (ctx.notes.has(key)) return key;
   const st = await lstat(abs).catch(() => undefined);
   return st === undefined ? key : keyOnDisk(ctx.vaultRoot, key);
+}
+
+/**
+ * When `path` is the old name of a case rename in `entry`, the new name: the
+ * other file the entry wrote that lands on the same directory entry.
+ */
+async function renamedAway(
+  ctx: ServerContext,
+  entry: JournalEntry,
+  path: string,
+): Promise<string | undefined> {
+  const key = await indexKey(ctx, resolveVaultPath(ctx, path));
+  for (const g of entry.files) {
+    if (g.path === path || g.postHash === null) continue;
+    if ((await indexKey(ctx, resolveVaultPath(ctx, g.path))) === key) return g.path;
+  }
+  return undefined;
 }
 
 function evicted(seq: number): Error {

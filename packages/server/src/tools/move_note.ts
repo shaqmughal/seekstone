@@ -1,4 +1,3 @@
-import type { BigIntStats } from 'node:fs';
 import { lstat, mkdir, readFile, rename } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
@@ -13,7 +12,7 @@ import {
 import { buildDoc, removeDoc, upsertDoc } from '../index/doc.js';
 import { buildResolveMaps } from '../index/resolve.js';
 import { assertWritable, canWrite } from '../policy.js';
-import { foldPath, keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
+import { keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
 import { hasMarkdownLinkTo, rewriteNoteLinks } from './rewrite_links.js';
 
 export const MoveNoteInput = z.object({
@@ -88,14 +87,38 @@ export async function moveNote(
     throw new Error(`Destination already exists: ${input.to}. Pass overwrite: true to replace it.`);
   }
 
-  // The destination's vault key, and with overwrite the replaced note's key.
-  // They differ when the filesystem folds case or Unicode normalization.
-  const toKey = vaultRelative(ctx.vaultRoot, absTo);
-  let replacedKey = toKey;
-  let dstStat: BigIntStats | undefined;
-  if (existingAtTo !== null && !ctx.notes.has(toKey)) {
-    dstStat = await lstat(absTo, { bigint: true });
-    replacedKey = (await indexedSpelling(ctx, toKey, dstStat)) ?? toKey;
+  // Vault keys for both ends, resolved once and used for the index, the link
+  // text, the journal and the result. `./dst.md` becomes `dst.md`, and a
+  // respelled name that the filesystem folds onto an existing entry becomes
+  // that entry's name. Names are matched by directory entry, never by inode,
+  // so a hard link stays a note of its own. An exact indexed key costs nothing.
+  const fromKey = await entryKey(ctx, absFrom, '.trash');
+  const givenKey = vaultRelative(ctx.vaultRoot, absTo);
+  let toKey = givenKey;
+  // The existing entry `to` overwrites, if any.
+  let replacedKey: string | undefined;
+  if (existingAtTo !== null) {
+    replacedKey = await entryKey(ctx, absTo);
+    if (replacedKey === fromKey) {
+      // `to` names the source itself. The same spelling moves nothing; a
+      // different one is a rename of one file (a case change), journaled as
+      // a plain move so undo renames it back.
+      if (givenKey === fromKey) return unmoved(fromKey, raw);
+      replacedKey = undefined;
+      existingAtTo = null;
+      // One file means one folder: the rename changes only the file name, so
+      // the folder keeps its spelling on disk (`sub/a.md` -> `SUB/A.md` lands
+      // at `sub/A.md`). Vault keys always use `/`.
+      const slash = fromKey.lastIndexOf('/');
+      const name = givenKey.slice(givenKey.lastIndexOf('/') + 1);
+      toKey = slash === -1 ? name : `${fromKey.slice(0, slash + 1)}${name}`;
+      // Only the folder was respelled: the name on disk doesn't change.
+      if (toKey === fromKey) return unmoved(fromKey, raw);
+      // The combined key is the name written, so the policy checks it too.
+      assertWritable(ctx.policy, toKey, ctx.vaultRoot);
+    } else {
+      toKey = replacedKey;
+    }
   }
 
   // Snapshot pre-move state: link resolution before/after the move differs,
@@ -107,33 +130,26 @@ export async function moveNote(
   // The moved note's own outgoing links are untouched by design — wikilinks
   // are path-independent, and rewriting its relative markdown links is a
   // separate concern from "don't orphan the note in the graph".
-  const linkers = [...(ctx.backlinks.get(input.from) ?? [])];
+  const linkers = [...(ctx.backlinks.get(fromKey) ?? [])];
   const candidates = new Set<string>();
   if (input.rewriteLinks) {
     for (const ref of linkers) candidates.add(ref.path);
     for (const [path, doc] of preNotes) {
-      if (path === input.from || candidates.has(path)) continue;
-      if (hasMarkdownLinkTo(doc.raw, path, input.from)) candidates.add(path);
+      if (path === fromKey || candidates.has(path)) continue;
+      if (hasMarkdownLinkTo(doc.raw, path, fromKey)) candidates.add(path);
     }
-    candidates.delete(input.from);
+    candidates.delete(fromKey);
     // With overwrite, the old destination is discarded. Rewriting its links
     // would write its stale bytes back over the moved note.
     candidates.delete(toKey);
-    candidates.delete(replacedKey);
-    // Backstop when no index key matched: drop the destination file itself.
-    if (dstStat !== undefined && replacedKey === toKey) {
-      for (const path of candidates) {
-        if (await sameFile(join(ctx.vaultRoot, path), dstStat)) candidates.delete(path);
-      }
-    }
   }
 
   // Compute every link rewrite against the post-move resolution view BEFORE
   // touching disk, so the whole operation can be journaled under one seq
   // (undo restores all touched files or none) before the first byte changes.
   const postNotes = new Map(preNotes);
-  postNotes.delete(input.from);
-  postNotes.set(input.to, buildDoc(input.to, raw));
+  postNotes.delete(fromKey);
+  postNotes.set(toKey, buildDoc(toKey, raw));
 
   const rewrites: { path: string; pre: string; content: string; count: number }[] = [];
   const skipped: string[] = [];
@@ -147,38 +163,30 @@ export async function moveNote(
       skipped.push(path);
       continue;
     }
-    const { content, count } = rewriteNoteLinks(
-      doc.raw,
-      path,
-      input.from,
-      input.to,
-      preNotes,
-      postNotes,
-    );
+    const { content, count } = rewriteNoteLinks(doc.raw, path, fromKey, toKey, preNotes, postNotes);
     rewrites.push({ path, pre: doc.raw, content, count });
   }
 
   if (ctx.journal) {
     const txn = ctx.journal.begin('move_note');
-    await txn.add(input.from, raw, null);
-    await txn.add(input.to, existingAtTo, raw);
+    await txn.add(fromKey, raw, null);
+    await txn.add(toKey, existingAtTo, raw);
     for (const r of rewrites) if (r.count > 0) await txn.add(r.path, r.pre, r.content);
     await txn.commit();
   }
 
   await mkdir(dirname(absTo), { recursive: true });
-  await rename(absFrom, absTo);
+  // Rename onto the replaced entry's own name: NTFS would take `to`'s spelling.
+  await rename(absFrom, toKey === givenKey ? absTo : join(ctx.vaultRoot, toKey));
 
   // Drop the old entry. removeDoc clears the moved note's own outgoing refs
   // first, while that entry is still readable. Inbound refs stay under the
   // old key until the linkers are re-registered below, so they aren't parked.
-  removeDoc(ctx, input.from, { parkInbound: false });
-  // Index under the name now on disk: APFS keeps the replaced spelling, NTFS
-  // takes `to`'s. keyOnDisk doesn't throw, so it can't fail a finished move.
-  const destKey = replacedKey === toKey ? toKey : await keyOnDisk(ctx.vaultRoot, toKey);
-  const replacedLinkers = existingAtTo === null ? [] : [...(ctx.backlinks.get(replacedKey) ?? [])];
-  removeDoc(ctx, replacedKey, { parkInbound: false });
-  if (upsertDoc(ctx, buildDoc(destKey, raw))) addNoteBacklinks(ctx, destKey, raw);
+  removeDoc(ctx, fromKey, { parkInbound: false });
+  const replacedLinkers =
+    replacedKey === undefined ? [] : [...(ctx.backlinks.get(replacedKey) ?? [])];
+  if (replacedKey !== undefined) removeDoc(ctx, replacedKey, { parkInbound: false });
+  if (upsertDoc(ctx, buildDoc(toKey, raw))) addNoteBacklinks(ctx, toKey, raw);
 
   // One resolution snapshot for both loops below: they change note content
   // but never which paths exist or their aliases.
@@ -220,11 +228,11 @@ export async function moveNote(
   }
 
   // Nothing resolves to the old path anymore — drop the stale key.
-  clearInboundBacklinks(ctx, input.from);
+  clearInboundBacklinks(ctx, fromKey);
 
   const result: MoveNoteResult = {
-    from: input.from,
-    to: input.to,
+    from: fromKey,
+    to: toKey,
     notesRewritten,
     linksRewritten,
     contentHash: contentHash(raw),
@@ -233,20 +241,31 @@ export async function moveNote(
   return result;
 }
 
-async function sameFile(abs: string, target: BigIntStats): Promise<boolean> {
-  const st = await lstat(abs, { bigint: true }).catch(() => undefined);
-  return st?.ino === target.ino && st.dev === target.dev;
+/**
+ * The vault key of an existing file: the exact key when it is indexed (no
+ * syscalls), otherwise the directory entry the path lands on.
+ */
+async function entryKey(ctx: ServerContext, abs: string, allow?: '.trash'): Promise<string> {
+  const key = vaultRelative(ctx.vaultRoot, abs);
+  const found = ctx.notes.has(key) ? key : await keyOnDisk(ctx.vaultRoot, key);
+  if (found === key) return key;
+  // foldPath may fold differently from the filesystem: the folded name must be
+  // writable and the file the path opened, or the journal would be wrong.
+  assertWritable(ctx.policy, found, ctx.vaultRoot, allow);
+  const a = await lstat(abs, { bigint: true });
+  const b = await lstat(join(ctx.vaultRoot, found), { bigint: true });
+  if (a.ino !== b.ino || a.dev !== b.dev)
+    throw new Error(`${key} and ${found} are different files`);
+  return found;
 }
 
-/** The index key folding to `toKey` that is the same file (bigint dev/ino). */
-async function indexedSpelling(
-  ctx: ServerContext,
-  toKey: string,
-  target: BigIntStats,
-): Promise<string | undefined> {
-  const want = foldPath(toKey);
-  for (const key of ctx.notes.keys()) {
-    if (foldPath(key) === want && (await sameFile(join(ctx.vaultRoot, key), target))) return key;
-  }
-  return undefined;
+/** A move onto the note's own name: nothing changes on disk or in the index. */
+function unmoved(key: string, raw: string): MoveNoteResult {
+  return {
+    from: key,
+    to: key,
+    notesRewritten: 0,
+    linksRewritten: 0,
+    contentHash: contentHash(raw),
+  };
 }
