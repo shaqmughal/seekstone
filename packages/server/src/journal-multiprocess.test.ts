@@ -11,7 +11,7 @@ import {
 } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { contentHash } from './content-hash.js';
 import { dispatch } from './dispatch.js';
 import { buildIndex } from './index/build.js';
@@ -31,6 +31,20 @@ import { undoWrite } from './tools/undo_write.js';
 
 // SHA-559: two Journal instances stand in for two server processes on one vault.
 
+/** When set, runs once just before the next renameSync: the other process's turn. */
+const beforeRename = vi.hoisted(() => ({ run: undefined as (() => void) | undefined }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  const renameSync = (from: string, to: string): void => {
+    const run = beforeRename.run;
+    beforeRename.run = undefined;
+    run?.();
+    fs.renameSync(from, to);
+  };
+  return { ...fs, renameSync, default: { ...fs, renameSync } };
+});
+
 let vault: string;
 const BIG = { maxBytes: 1e9, maxEntries: 1e6 };
 const hist = (...p: string[]) => join(vault, HISTORY_DIR, ...p);
@@ -42,6 +56,7 @@ beforeEach(async () => {
   vault = await mkdtemp(join(tmpdir(), 'seekstone-journal-mp-'));
 });
 afterEach(async () => {
+  beforeRename.run = undefined;
   await rm(vault, { recursive: true, force: true });
 });
 
@@ -170,13 +185,23 @@ describe('Journal shared by two processes', () => {
   // SHA-566: blob writes went through one fixed temp path per blob, so two
   // processes storing the same pre-image could rename or truncate each other's
   // temp file.
+  // SHA-577: `add` stores its blob synchronously, so two adds started together
+  // ran one after the other. Now the second add runs inside the first, after
+  // its temp file is written and before it is renamed into place.
   it('two instances storing the same pre-image at once both succeed', async () => {
     const a = await Journal.open(vault, BIG);
     const b = await Journal.open(vault, BIG);
     for (let i = 0; i < 20; i++) {
       const pre = `shared ${i} ${'x'.repeat(50_000)}`;
-      await Promise.all([a.begin('a').add('a.md', pre, 'y'), b.begin('b').add('b.md', pre, 'y')]);
+      let inner: Promise<void> | undefined;
+      beforeRename.run = () => {
+        inner = b.begin('b').add('b.md', pre, 'y');
+      };
+      await a.begin('a').add('a.md', pre, 'y');
+      expect(inner).toBeDefined(); // the adds overlapped
+      await inner;
       expect(await a.preimage(contentHash(pre))).toBe(pre);
+      expect(await b.preimage(contentHash(pre))).toBe(pre);
     }
     // Only finished blobs are left: no temp files.
     expect((await readdir(hist('blobs'))).every((n) => /^[0-9a-f]{64}$/.test(n))).toBe(true);
@@ -185,7 +210,13 @@ describe('Journal shared by two processes', () => {
   it('counts a blob stored twice at once by one instance only once', async () => {
     const a = await Journal.open(vault, BIG);
     const pre = 'y'.repeat(10_000);
-    await Promise.all([a.begin('a').add('a.md', pre, 'z'), a.begin('b').add('b.md', pre, 'z')]);
+    let inner: Promise<void> | undefined;
+    beforeRename.run = () => {
+      inner = a.begin('b').add('b.md', pre, 'z');
+    };
+    await a.begin('a').add('a.md', pre, 'z');
+    expect(inner).toBeDefined();
+    await inner;
     expect(a.storedBytes).toBe(10_000);
   });
 

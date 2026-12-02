@@ -224,9 +224,10 @@ describe('moveNote', () => {
       // One file under two spellings: the old destination was overwritten,
       // so its link rewrite must not run and clobber the moved note.
       expect(result.notesRewritten).toBe(0);
-      // The index holds one entry for it, under the name now on disk, with
-      // the moved content. The replaced note's outgoing links are gone.
+      // One index entry, under the replaced note's name, which stays the name
+      // on disk (SHA-661), with the moved content. Its old links are gone.
       const stored = await storedSpelling(dstKey);
+      expect(stored).toBe(dstKey);
       expect([...local.notes.keys()].sort()).toEqual([otherKey, stored].sort());
       expect(local.notes.get(stored)?.raw).toBe(srcRaw);
       expect(local.backlinks.get(otherKey) ?? []).toEqual([]);
@@ -256,12 +257,12 @@ describe('moveNote', () => {
     moveOntoRespelledDestination('ow-sub/dst.md', 'OW-SUB/dst.md', caseInsensitiveFs));
 
   // A hard link to the destination is its own note: after the rename it keeps
-  // the old inode, so its link is rewritten. When the index doesn't hold the
-  // destination, the inode backstop can't tell the two apart and leaves the
-  // link alone. An indexed note missing from disk doesn't fail the move.
+  // the old inode, so its link is rewritten, whether or not the index holds
+  // the destination (SHA-661). An indexed note missing from disk doesn't fail
+  // the move.
   it.each([
     ['still rewrites a hard link to an indexed destination', true],
-    ['leaves a hard link to an unindexed destination alone', false],
+    ['rewrites a hard link to an unindexed destination too', false],
   ])('%s', async (_, indexDst) => {
     const local = freshCtx();
     const [src, dst, hl] = [`hl-src-${indexDst}.md`, `hl-dst-${indexDst}.md`, `hl-${indexDst}.md`];
@@ -280,7 +281,7 @@ describe('moveNote', () => {
     expect(await readFile(join(tmpDir, dst), 'utf8')).toBe('the moved note');
     expect(local.notes.get(dst)?.raw).toBe('the moved note');
     expect(result.contentHash).toBe(contentHash('the moved note'));
-    expect((await readFile(join(tmpDir, hl), 'utf8')) === dstRaw).toBe(!indexDst);
+    expect(await readFile(join(tmpDir, hl), 'utf8')).toBe(`See [[${dst.slice(0, -3)}]].`);
   });
 
   it('throws on path traversal in from', async () => {

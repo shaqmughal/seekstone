@@ -95,7 +95,7 @@ The queue only acts on PRs where a maintainer turned on auto-merge.
 
 ### Coverage on Codecov
 
-`codecov/patch` asks for 80% coverage of the lines a PR changes (`codecov.yml`). It shows red when a PR falls short but it is not a required check, because Codecov doesn't report on every Dependabot PR. The `ignore` list in `codecov.yml` mirrors the coverage excludes in each `vitest.config.ts`; change both together.
+`codecov/patch` asks for 80% coverage of the lines a PR changes (`codecov.yml`). CI uploads coverage from the Linux leg and server coverage from the macOS leg, and Codecov merges them, so a line that only runs on macOS (a case-insensitive file system, for example) counts as covered. The macOS run is reporting only; the thresholds are enforced on Linux. It shows red when a PR falls short but it is not a required check, because Codecov doesn't report on every Dependabot PR. The `ignore` list in `codecov.yml` mirrors the coverage excludes in each `vitest.config.ts`; change both together.
 
 ## Quality rules
 
