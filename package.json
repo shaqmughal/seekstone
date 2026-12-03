@@ -41,7 +41,7 @@
     "@changesets/cli": "^3.0.3",
     "@types/node": "^26.6.6",
     "@vitest/coverage-v8": "^5.1.1",
-    "fast-check": "^4.10.3",
+    "fast-check": "^4.11.0",
     "jsdom": "^29.1.1",
     "markdown-it": "^15.0.3",
     "mermaid": "^12.4.0",
