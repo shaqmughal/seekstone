@@ -1,5 +1,11 @@
 # seekstone
 
+## 0.29.0
+
+### Minor Changes
+
+- 9d19461: Journal entries, `list_writes` rows and audit records now carry the server session and client name, and `list_writes` can filter by session.
+
 ## 0.28.2
 
 ### Patch Changes
