@@ -9,6 +9,7 @@ import { dispatch } from './dispatch.js';
 import { buildIndex } from './index/build.js';
 import { createLogger } from './log.js';
 import { PERMISSIVE_POLICY } from './policy.js';
+import { SESSION_ID } from './session.js';
 
 // SHA-580: writeSync may write fewer bytes than asked. These tests make it do
 // so for the audit file and check that a record is written whole or the call
@@ -99,6 +100,8 @@ const rec = (tool: string): AuditRecord => ({
   durationMs: 1,
   files: [{ path: `${tool}.md`, hashAfter: 'é'.repeat(20) }],
 });
+/** The record as `record` writes it: with this process's session and no client yet. */
+const written = (tool: string) => ({ ...rec(tool), session: SESSION_ID, client: null });
 
 /** Each line of the audit file: a record's tool, or the raw text if it doesn't parse. */
 async function lines(): Promise<string[]> {
@@ -142,7 +145,7 @@ describe('AuditLog with short writes', () => {
     audit.record(rec('b'));
     expect(await lines()).toEqual(['a', 'b', '']);
     const first = (await readFile(auditPath, 'utf8')).split('\n')[0] as string;
-    expect(JSON.parse(first)).toEqual(rec('a'));
+    expect(JSON.parse(first)).toEqual(written('a'));
   });
 
   it('throws when a write makes no progress', () => {
@@ -210,7 +213,7 @@ describe('AuditLog with short writes', () => {
 
   it('counts the leading newline when deciding to rotate', async () => {
     await writeFile(auditPath, 'x', 'utf8');
-    const line = `${JSON.stringify(rec('b'))}\n`;
+    const line = `${JSON.stringify(written('b'))}\n`;
     open(1 + Buffer.byteLength(line)).record(rec('b'));
     expect(await readFile(`${auditPath}.1`, 'utf8')).toBe('x');
     expect(await readFile(auditPath, 'utf8')).toBe(line);
@@ -233,13 +236,13 @@ describe('AuditLog with short writes', () => {
 
   it('keeps a complete record when fsync fails, and counts it for rotation', async () => {
     // Room for one record: the second one must rotate the first out.
-    const audit = open(Buffer.byteLength(`${JSON.stringify(rec('a'))}\n`) + 1);
+    const audit = open(Buffer.byteLength(`${JSON.stringify(written('a'))}\n`) + 1);
     chunk.fsyncFails = true;
     expect(() => audit.record(rec('a'))).toThrow(/EIO/);
     chunk.fsyncFails = false;
     expect(await lines()).toEqual(['a', '']);
     audit.record(rec('b'));
-    expect(JSON.parse((await readFile(`${auditPath}.1`, 'utf8')).trim())).toEqual(rec('a'));
+    expect(JSON.parse((await readFile(`${auditPath}.1`, 'utf8')).trim())).toEqual(written('a'));
     expect(await lines()).toEqual(['b', '']);
   });
 

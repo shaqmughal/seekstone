@@ -168,7 +168,15 @@ flowchart TD
      a relative path resolves against the vault root; a missing, unreadable or
      empty file means no instructions, never a boot failure);
    - wires the `@modelcontextprotocol/sdk` `Server` to a `StdioServerTransport`
-     with `ListTools` and `CallTool` handlers.
+     with `ListTools` and `CallTool` handlers. Once the client's `initialize`
+     handshake completes, its name (`getClientVersion()?.name`, or `null`) is
+     handed to the journal and the audit log.
+
+   A **session** is one run of this process. `session.ts` picks its ID (8 hex
+   characters) when the server starts, and the journal and audit log take it
+   as an option. Every journal row and audit record carries `session` and
+   `client`, and `list_writes` can filter by session (`"current"` is this
+   process's).
 
    `ListTools` answers from `tool-list.ts` (`visibleTools(policy)`). In read-only
    mode the 11 write tools are unregistered entirely, not just rejected;
@@ -549,7 +557,7 @@ are the receipts.
 | `get_links` | read | Outgoing wikilinks/embeds of a note |
 | `resolve_note` | read | Reference (name/path/alias) → canonical path(s) with provenance |
 | `get_periodic_note` | read | Resolve today's / a given date's periodic note; `createIfMissing: true` creates it (ignored in read-only mode) |
-| `list_writes` | read | Recent journal entries (seq, tool, paths, undoable) — metadata only |
+| `list_writes` | read | Recent journal entries (seq, tool, paths, undoable, session, client), optionally one session's — metadata only |
 | `create_note` | write | Create a new note |
 | `delete_note` | write | Move a note to `.trash/` (recoverable); `permanent: true` unlinks (still undoable via the journal); optional `prevHash` CAS guard |
 | `move_note` | write | Move/rename a note, rewriting inbound links in other notes; optional `prevHash` CAS guard |

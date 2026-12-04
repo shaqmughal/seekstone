@@ -301,8 +301,16 @@ the read scope).
 Before any write tool changes a byte, it journals the **pre-image of every
 file it is about to touch** under `<vault>/.seekstone/history/` —
 content-addressed blobs (identical states are stored once) plus a JSONL
-manifest row `{ seq, ts, tool, files: [{ path, preHash, postHash }] }`.
-`list_writes` lists the journal; `undo_write` restores byte-identically. A
+manifest row `{ seq, ts, tool, files: [{ path, preHash, postHash }], session,
+client }`. `session` names the session that wrote the row: one run of the
+server process, identified by 8 hex characters the server picks at startup.
+One Claude Desktop process serves many chats, so a session is the process,
+not a chat. `client` is the name the MCP client sent in `initialize`, or
+`null` if it sent none or the write came before the handshake finished. Rows
+written before these fields existed list with `session: null` and
+`client: null` and can still be undone.
+`list_writes` lists the journal (`session: "current"` or an ID lists one
+session's writes); `undo_write` restores byte-identically. A
 multi-file `move_note` or `rename_heading` is journaled under one `seq`, and
 its undo restores every file in it (the note *and* every link rewrite); a
 `delete_note` is restored even when it was `permanent: true`. Undo is CAS
@@ -433,7 +441,10 @@ agent itself can drive.
   [`journal-rollback.test.ts`](../packages/server/src/journal-rollback.test.ts)
   (a failed append leaves only a void row that keeps its `seq`, another
   process that read the row rereads the manifest before it writes, a failed
-  compaction doesn't fail the write), and the harness `undo-roundtrip` op — a
+  compaction doesn't fail the write),
+  [`boot-session.test.ts`](../packages/server/src/boot-session.test.ts) (two
+  server processes stamp different sessions and the client name, `list_writes`
+  filters by session, an older row lists with nulls and can be undone), and the harness `undo-roundtrip` op — a
   write through the server, then `undo_write`, must leave the note
   byte-identical to its original. `journal.test.ts` covers both caps: the
   byte cap marks rows `undoable: false`, and the entry cap drops rows and
@@ -444,7 +455,9 @@ agent itself can drive.
 With `SEEKSTONE_AUDIT_FILE` set, the dispatcher appends one JSONL record for
 **every write-tool call** — successful or refused — after the call completes:
 `{ v: 1, ts, tool, outcome, durationMs, seq?, files: [{ path, hashBefore,
-hashAfter }], ...opDetail, error? }`. `outcome` is one of `ok`,
+hashAfter }], ...opDetail, error?, session, client }`. `session` and `client`
+are the same values the journal stamps on its rows (§9), so a record can be
+matched to the server run and client that made it. `outcome` is one of `ok`,
 `hash_conflict`, `undo_conflict`, `policy_denied`, or `error`, so the trail
 shows *attempts*, not just changes — a policy-denied write is exactly what a
 user auditing an agent wants to see. The hashes are the same sha-256 values

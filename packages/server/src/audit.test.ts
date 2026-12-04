@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AuditLog, type AuditRecord, classifyError, resolveAuditConfig } from './audit.js';
+import { SESSION_ID } from './session.js';
 
 let dir: string;
 
@@ -65,7 +66,8 @@ describe('AuditLog', () => {
 
   it('rotates to <file>.1 past the cap, keeping every record across the boundary', async () => {
     const path = join(dir, 'audit.jsonl');
-    const one = `${JSON.stringify(rec())}\n`.length;
+    // A record as written: with the session and client fields.
+    const one = `${JSON.stringify({ ...rec(), session: SESSION_ID, client: null })}\n`.length;
     const log = AuditLog.open({ path, maxBytes: one * 2 + 1 });
     log.record(rec({ durationMs: 1 }));
     log.record(rec({ durationMs: 2 }));
@@ -81,6 +83,28 @@ describe('AuditLog', () => {
     const log = AuditLog.open({ path, maxBytes: 5 });
     log.record(rec());
     await expect(stat(`${path}.1`)).rejects.toThrow();
+  });
+
+  it('stamps every record with the session and the client name once it is set (SHA-654)', async () => {
+    const path = join(dir, 'audit.jsonl');
+    const log = AuditLog.open({ path, maxBytes: 1e6 });
+    expect(log.session).toBe(SESSION_ID);
+    expect(SESSION_ID).toMatch(/^[0-9a-f]{8}$/);
+    log.record(rec({ durationMs: 1 }));
+    log.setClient('claude-ai');
+    log.record(rec({ durationMs: 2 }));
+    // A tool detail can't overwrite them.
+    log.record(rec({ durationMs: 3, session: 'spoofed', client: 'spoofed' }));
+    AuditLog.open({ path, maxBytes: 1e6 }, { session: '0badcafe' }).record(rec());
+    const lines = (await readFile(path, 'utf8')).trim().split('\n');
+    expect(lines.map((l) => JSON.parse(l)).map(({ session, client }) => [session, client])).toEqual(
+      [
+        [SESSION_ID, null],
+        [SESSION_ID, 'claude-ai'],
+        [SESSION_ID, 'claude-ai'],
+        ['0badcafe', null],
+      ],
+    );
   });
 
   it('open throws for an unwritable path', () => {

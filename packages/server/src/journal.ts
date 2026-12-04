@@ -23,6 +23,7 @@ import { syncDir } from './dir-sync.js';
 import { envFlag } from './env.js';
 import type { Logger } from './log.js';
 import { parseSize } from './log.js';
+import { SESSION_ID } from './session.js';
 import { writeAll } from './write-all.js';
 
 /**
@@ -34,11 +35,13 @@ import { writeAll } from './write-all.js';
  * states dedupe for free) and appends one JSONL line to
  * `<vault>/.seekstone/history/manifest.jsonl`:
  *
- *   { seq, ts, tool, files: [{ path, preHash, postHash }], undoOf? }
+ *   { seq, ts, tool, files: [{ path, preHash, postHash }], undoOf?, session, client }
  *
  * `preHash: null` = the file did not exist before (a create); `postHash:
  * null` = it does not exist after (a delete or move-away). Only pre-images
- * are stored — the post-state is what is on disk.
+ * are stored — the post-state is what is on disk. `session` is the ID of the
+ * server process that wrote the row (`session.ts`) and `client` the MCP
+ * client name it was given (null when none). Older rows have neither.
  *
  * Durability: blobs and the manifest line are fsync'd before the tool is
  * allowed to touch the vault. A crash after the journal commit but before
@@ -79,6 +82,10 @@ export interface JournalEntry {
   files: JournalFile[];
   /** For undo entries: the seq this entry reverted. */
   undoOf?: number;
+  /** ID of the server process that wrote the row. Absent on rows from before SHA-654. */
+  session?: string;
+  /** That process's MCP client name; null when it had none. Absent on older rows. */
+  client?: string | null;
 }
 
 /**
@@ -100,6 +107,16 @@ export interface JournalListRow {
   paths: string[];
   undoable: boolean;
   undoOf?: number;
+  /** Null for rows written before sessions were recorded. */
+  session: string | null;
+  client: string | null;
+}
+
+export interface JournalListOptions {
+  limit?: number;
+  path?: string;
+  session?: string;
+  visible?: (path: string) => boolean;
 }
 
 export interface JournalConfig {
@@ -215,6 +232,10 @@ export interface JournalTxn {
 
 export class Journal {
   readonly config: JournalConfig;
+  /** This process's session ID, stamped on every row it commits. */
+  readonly session: string;
+  /** The MCP client's name once `initialize` has run; null before, or when it sent none. */
+  private client: string | null = null;
   private readonly dir: string;
   private readonly blobDir: string;
   private readonly manifestPath: string;
@@ -250,9 +271,11 @@ export class Journal {
     vaultRoot: string,
     config: JournalConfig,
     blobSizes: Map<string, number>,
+    session: string,
     log?: Logger,
   ) {
     this.config = config;
+    this.session = session;
     this.dir = join(vaultRoot, HISTORY_DIR);
     this.blobDir = join(this.dir, 'blobs');
     this.manifestPath = join(this.dir, 'manifest.jsonl');
@@ -267,7 +290,7 @@ export class Journal {
   static async open(
     vaultRoot: string,
     config: JournalConfig,
-    opts: { log?: Logger } = {},
+    opts: { log?: Logger; session?: string } = {},
   ): Promise<Journal> {
     const dir = join(vaultRoot, HISTORY_DIR);
     const blobDir = join(dir, 'blobs');
@@ -282,7 +305,7 @@ export class Journal {
         /* vanished between readdir and stat — treat as absent */
       }
     }
-    const journal = new Journal(vaultRoot, config, blobSizes, opts.log);
+    const journal = new Journal(vaultRoot, config, blobSizes, opts.session ?? SESSION_ID, opts.log);
     await journal.enqueue(() => journal.load());
     journal.opened = true;
     // A torn last line from a crash: not listed; the next commit cuts it off.
@@ -503,23 +526,28 @@ export class Journal {
     };
   }
 
-  /** Newest-first rows for `list_writes`. */
+  /** Set the MCP client name once the `initialize` handshake has given it. */
+  setClient(client: string | null): void {
+    this.client = client;
+  }
+
   /**
-   * Newest-first metadata rows. `visible` hides entries that touched any path
-   * it rejects (the read scope, SHA-291 D3); hidden entries don't count
-   * toward `total` either.
+   * Newest-first metadata rows for `list_writes`. `visible` hides entries that
+   * touched any path it rejects (the read scope, SHA-291 D3); hidden entries
+   * don't count toward `total` either. `session` keeps only that session's rows.
    */
-  list(opts: { limit?: number; path?: string; visible?: (path: string) => boolean } = {}): {
+  list(opts: JournalListOptions = {}): {
     writes: JournalListRow[];
     total: number;
   } {
     const limit = opts.limit ?? 20;
-    const { path, visible } = opts;
+    const { path, session, visible } = opts;
     // Void rows are failed writes that changed nothing: never listed.
     const filtered = this.entries.filter(
       (e) =>
         !isVoid(e) &&
         (path === undefined || e.files.some((f) => f.path === path)) &&
+        (session === undefined || e.session === session) &&
         (visible === undefined || e.files.every((f) => visible(f.path))),
     );
     const writes: JournalListRow[] = [];
@@ -531,6 +559,8 @@ export class Journal {
         tool: e.tool,
         paths: e.files.map((f) => f.path),
         undoable: this.isUndoable(e),
+        session: e.session ?? null,
+        client: e.client ?? null,
       };
       if (e.undoOf !== undefined) row.undoOf = e.undoOf;
       writes.push(row);
@@ -700,6 +730,8 @@ export class Journal {
     }
     const entry: JournalEntry = { seq: this.nextSeq, ts: new Date().toISOString(), tool, files };
     if (undoOf !== undefined) entry.undoOf = undoOf;
+    entry.session = this.session;
+    entry.client = this.client;
     // A torn last line (a failed or crashed append) is cut off first, under
     // the lock: completing it with a newline could turn it into a valid row
     // that duplicates this entry's seq.
