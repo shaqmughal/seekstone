@@ -1,5 +1,0 @@
----
-"seekstone": patch
----
-
-On Linux, a note write into a folder whose entry is already on disk now survives a power cut once it reports success, as far as a plain fsync allows: the folder is fsynced after the write's rename. While history is on, so does the pre-image blob that lets you undo the write. With `SEEKSTONE_HISTORY=0`, or when history is turned off at startup, writes have no pre-image to keep. Three gaps remain. A write that creates a new folder doesn't fsync that folder's parent, so a power cut can lose the new folder and every note written into it until the parent reaches disk. `move_note` and `delete_note`'s move to `.trash/` rename without a folder fsync, so a power cut can bring the note back at its old path. The history folders and the history manifest aren't folder-synced when they are first created, so a power cut soon after a vault's first journaled write can keep the note and lose its undo history. If the folder fsync fails, the write still succeeds without this guarantee. macOS and Windows are unchanged: on macOS a folder fsync measured about 5 ms per write on APFS, and plain fsync there doesn't flush the drive's cache anyway.
