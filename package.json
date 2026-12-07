@@ -44,7 +44,7 @@
     "fast-check": "^4.11.0",
     "jsdom": "^31.0.1",
     "markdown-it": "^15.0.3",
-    "mermaid": "^12.4.0",
+    "mermaid": "^12.4.1",
     "tsup": "^9.0.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
