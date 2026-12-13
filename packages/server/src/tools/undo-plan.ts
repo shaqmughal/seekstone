@@ -1,0 +1,77 @@
+import type { JournalEntry } from '../journal.js';
+
+/**
+ * The session undo plan (SHA-491 D2, D3): which paths an undo of one
+ * session's entries (in seq order) would put back, and which groups it must
+ * leave and why. Pure: disk, journal and policy come in through `PlanIO`.
+ */
+export interface UndoPlan {
+  restore: { path: string; to: 'previous' | 'absent' }[];
+  /** Only paths the read scope shows. */
+  skipped: { paths: string[]; reason: 'changed_since' | 'chain_broken' | 'out_of_scope' }[];
+  /** Groups whose pre-session state was evicted, and the entries that held it. */
+  notUndoable: { paths: string[]; seqs: number[] }[];
+}
+
+export interface PlanIO {
+  /** Hash on disk now; null when absent. */
+  currentHash(path: string): string | null;
+  hasPreimage(hash: string): boolean;
+  visible(path: string): boolean;
+  writable(path: string): boolean;
+}
+
+export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): UndoPlan {
+  // Per path: hash before the session's first write and after its last, the
+  // entry holding the first pre-image, and whether an outside write broke the chain.
+  const state = new Map<
+    string,
+    { before: string | null; after: string | null; seq: number; broken: boolean }
+  >();
+  // Union-find: the paths of one entry form one group, so a move's old path,
+  // new path and relinked notes stay together.
+  const parent = new Map<string, string>();
+  const find = (p: string): string => (parent.get(p) === p ? p : find(parent.get(p) as string));
+  for (const e of entries) {
+    for (const f of e.files) {
+      const s = state.get(f.path);
+      if (s === undefined) {
+        state.set(f.path, { before: f.preHash, after: f.postHash, seq: e.seq, broken: false });
+        parent.set(f.path, f.path);
+      } else {
+        s.broken ||= f.preHash !== s.after;
+        s.after = f.postHash;
+      }
+      parent.set(find(f.path), find(e.files[0]?.path as string));
+    }
+  }
+  const groups = new Map<string, string[]>();
+  for (const p of state.keys()) groups.set(find(p), [...(groups.get(find(p)) ?? []), p]);
+
+  const plan: UndoPlan = { restore: [], skipped: [], notUndoable: [] };
+  for (const paths of groups.values()) {
+    const at = (p: string) => state.get(p) as NonNullable<ReturnType<typeof state.get>>;
+    // Hidden names never reach the result; a group with none shown is left out.
+    const shown = paths.filter(io.visible);
+    const evicted = paths.filter(
+      (p) => at(p).before !== null && !io.hasPreimage(at(p).before as string),
+    );
+    if (shown.length < paths.length || !paths.every(io.writable)) {
+      if (shown.length > 0) plan.skipped.push({ paths: shown, reason: 'out_of_scope' });
+    } else if (paths.some((p) => at(p).broken)) {
+      plan.skipped.push({ paths, reason: 'chain_broken' });
+    } else if (evicted.length > 0) {
+      const seqs = [...new Set(evicted.map((p) => at(p).seq))].sort((a, b) => a - b);
+      plan.notUndoable.push({ paths, seqs });
+    } else if (paths.some((p) => io.currentHash(p) !== at(p).after)) {
+      // Last, as the one reason `force` (part B2) may override.
+      plan.skipped.push({ paths, reason: 'changed_since' });
+    } else {
+      // A path back at its first state (created, then deleted) needs nothing.
+      for (const p of paths.filter((p) => at(p).before !== at(p).after)) {
+        plan.restore.push({ path: p, to: at(p).before === null ? 'absent' : 'previous' });
+      }
+    }
+  }
+  return plan;
+}

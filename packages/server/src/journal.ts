@@ -606,7 +606,12 @@ export class Journal {
   }
 
   isUndoable(entry: JournalEntry): boolean {
-    return entry.files.every((f) => f.preHash === null || this.blobSizes.has(f.preHash));
+    return entry.files.every((f) => f.preHash === null || this.hasPreimage(f.preHash));
+  }
+
+  /** True while the pre-image with this hash is stored (not evicted). */
+  hasPreimage(hash: string): boolean {
+    return this.blobSizes.has(hash);
   }
 
   /** Read a stored pre-image by hash. Throws (code ENOENT) if evicted. */

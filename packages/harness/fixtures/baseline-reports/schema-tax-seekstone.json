@@ -7,8 +7,8 @@
     {
       "mode": "read-write",
       "toolCount": 26,
-      "totalBytes": 26291,
-      "totalTokens": 5786,
+      "totalBytes": 26551,
+      "totalTokens": 5842,
       "instructionsBytes": 0,
       "instructionsTokens": 0,
       "prompts": {
@@ -78,6 +78,11 @@
           "tokens": 243
         },
         {
+          "name": "undo_write",
+          "bytes": 1077,
+          "tokens": 243
+        },
+        {
           "name": "move_note",
           "bytes": 1104,
           "tokens": 230
@@ -101,11 +106,6 @@
           "name": "resolve_note",
           "bytes": 880,
           "tokens": 191
-        },
-        {
-          "name": "undo_write",
-          "bytes": 817,
-          "tokens": 187
         },
         {
           "name": "delete_note",

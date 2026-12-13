@@ -28,7 +28,7 @@ import { RenameHeadingInput, renameHeading } from './tools/rename_heading.js';
 import { ReplaceInNoteInput, replaceInNote } from './tools/replace_in_note.js';
 import { ResolveNoteInput, resolveNote } from './tools/resolve_note.js';
 import { SearchInput, search } from './tools/search.js';
-import { UndoWriteInput, undoWrite } from './tools/undo_write.js';
+import { UndoWriteInput, undoSession, undoWrite } from './tools/undo_write.js';
 import { UpdateTaskInput, updateTask } from './tools/update_task.js';
 import { VaultStatsInput, vaultStats } from './tools/vault_stats.js';
 
@@ -574,6 +574,12 @@ async function run(ctx: ServerContext, name: string, args: unknown): Promise<Too
     }
     case 'undo_write': {
       const input = UndoWriteInput.parse(args);
+      if (input.session !== undefined) {
+        // A preview writes nothing, so it leaves no audit record. Compact JSON
+        // keeps a 50-write plan under 4 KB.
+        const plan = await undoSession(ctx, input.session, input);
+        return { content: [{ type: 'text', text: JSON.stringify(plan) }] };
+      }
       const result = await undoWrite(ctx, input);
       return {
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],

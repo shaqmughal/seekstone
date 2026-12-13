@@ -7,8 +7,9 @@ import type { ServerContext } from '../context.js';
 import { addNoteBacklinks, removeNoteBacklinks, restoreInboundRefs } from '../index/backlinks.js';
 import { buildDoc, removeDoc, upsertDoc } from '../index/doc.js';
 import { isVoid, type JournalEntry } from '../journal.js';
-import { assertWritable, isReadable, reservedFolder } from '../policy.js';
+import { assertWritable, isReadable, isWritable, reservedFolder } from '../policy.js';
 import { keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
+import { planSessionUndo, type UndoPlan } from './undo-plan.js';
 
 export const UndoWriteInput = z.object({
   seq: z
@@ -25,6 +26,19 @@ export const UndoWriteInput = z.object({
     .describe(
       'Restore even if a file changed after the journaled write. The clobbered state is journaled first, so nothing is lost. Defaults to false — conflicts are refused.',
     ),
+  // The ticket's union of 'current', 'last' and an 8-hex id, as one string
+  // pattern so the served schema stays a plain string (tool-schema-sync).
+  session: z
+    .string()
+    .regex(/^(current|last|[0-9a-f]{8})$/)
+    .optional()
+    .describe(
+      'Revert every write from one server session: current, last (the previous one), or an id from list_writes.',
+    ),
+  dryRun: z
+    .boolean()
+    .default(false)
+    .describe('Report what would be restored and what conflicts, without writing.'),
 });
 export type UndoWriteInput = z.input<typeof UndoWriteInput>;
 
@@ -64,16 +78,7 @@ export async function undoWrite(
   rawInput: UndoWriteInput,
 ): Promise<UndoWriteResult> {
   const input = UndoWriteInput.parse(rawInput);
-  const journal = ctx.journal;
-  if (!journal) {
-    throw new Error(
-      ctx.historyOffReason !== undefined
-        ? `${ctx.historyOffReason} Nothing to undo.`
-        : 'Write journal is disabled (SEEKSTONE_HISTORY=0); nothing to undo.',
-    );
-  }
-  // Another server process on this vault may have written since we last looked.
-  await journal.refresh();
+  const journal = await openJournal(ctx);
 
   // Entries that touched a path outside SEEKSTONE_READ_PATHS are invisible:
   // skipped as "latest", and not found by seq (SHA-291 D3).
@@ -217,6 +222,72 @@ export async function undoWrite(
   };
   if (conflicts.length > 0) result.overrode = conflicts;
   return result;
+}
+
+/**
+ * Plan reverting every write of one server session (`current`, `last` or an
+ * id). Preview only for now (part B2 applies it): it never writes.
+ */
+export async function undoSession(
+  ctx: ServerContext,
+  session: string,
+  input: { seq?: number; dryRun: boolean },
+): Promise<UndoPlan & { session: string; client: string | null; writes: number }> {
+  if (input.seq !== undefined) throw new Error('Pass seq or session, not both.');
+  const journal = await openJournal(ctx);
+  const all = journal.since(0);
+  // `last` skips rows from before sessions were recorded (they have none).
+  const id =
+    session === 'current'
+      ? journal.session
+      : session === 'last'
+        ? all.findLast((e) => e.session !== undefined && e.session !== journal.session)?.session
+        : session;
+  if (id === undefined) throw new Error('No earlier session has writes in the journal.');
+  const entries = all.filter((e) => e.session === id && !isVoid(e));
+  if (entries.length === 0 && id !== journal.session) {
+    throw new Error(`Session ${id} not found in the journal (list_writes shows sessions).`);
+  }
+  if (!input.dryRun) {
+    const hint = 'Session undo can only preview for now. Pass dryRun: true.';
+    throw new Error(JSON.stringify({ error: 'session_undo_apply_unavailable', hint }));
+  }
+  // Read in parallel: one after another, 50 paths cost 50 thread-pool trips.
+  const visible = (p: string) => isReadable(ctx.policy, p);
+  const paths = new Set(entries.flatMap((e) => e.files.map((f) => f.path)).filter(visible));
+  const current = new Map<string, string | null>();
+  await Promise.all(
+    [...paths].map(async (p) => {
+      const text = await readFile(resolveVaultPath(ctx, p), 'utf8').catch((err) => {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw err;
+      });
+      current.set(p, text === null ? null : contentHash(text));
+    }),
+  );
+  const plan = planSessionUndo(entries, {
+    currentHash: (p) => current.get(p) ?? null,
+    hasPreimage: (h) => journal.hasPreimage(h),
+    visible,
+    writable: (p) => isWritable(ctx.policy, p),
+  });
+  const client = entries.findLast((e) => typeof e.client === 'string')?.client ?? null;
+  return { session: id, client, writes: entries.length, ...plan };
+}
+
+/** The journal, refreshed with what other server processes wrote; throws when off. */
+async function openJournal(ctx: ServerContext): Promise<NonNullable<ServerContext['journal']>> {
+  const journal = ctx.journal;
+  if (!journal) {
+    throw new Error(
+      ctx.historyOffReason !== undefined
+        ? `${ctx.historyOffReason} Nothing to undo.`
+        : 'Write journal is disabled (SEEKSTONE_HISTORY=0); nothing to undo.',
+    );
+  }
+  // Another server process on this vault may have written since we last looked.
+  await journal.refresh();
+  return journal;
 }
 
 /** A file's identity (device and inode), or undefined when nothing is there. */
