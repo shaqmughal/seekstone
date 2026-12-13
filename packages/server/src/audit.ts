@@ -11,6 +11,7 @@ import {
   statSync,
 } from 'node:fs';
 import { parseSize } from './log.js';
+import { SESSION_ID } from './session.js';
 import { isSymlinkRefusal } from './symlinks.js';
 import { writeAll } from './write-all.js';
 
@@ -21,7 +22,10 @@ import { writeAll } from './write-all.js';
  * One record per write call:
  *
  *   { v: 1, ts, tool, outcome, durationMs, seq?, files: [{ path, hashBefore,
- *     hashAfter }], ...opDetail, error? }
+ *     hashAfter }], ...opDetail, error?, session, client }
+ *
+ * `session` and `client` are the same as on journal rows (`journal.ts`): this
+ * server process's ID and the MCP client name it was given, or null.
  *
  * `outcome` is `ok`, `hash_conflict`, `undo_conflict`, `policy_denied`, or
  * `error`. Hashes are the same sha-256 values `read_note` returns as
@@ -93,22 +97,32 @@ export function resolveAuditConfig(
 
 export class AuditLog {
   readonly path: string;
+  /** This process's session ID, stamped on every record. */
+  readonly session: string;
   private readonly maxBytes: number;
   private bytes: number; // where this instance last saw the file end
   private torn: boolean; // the file at `bytes` ends partway through a line
+  private client: string | null = null;
 
-  private constructor(path: string, maxBytes: number, bytes: number, torn: boolean) {
+  private constructor(
+    path: string,
+    maxBytes: number,
+    bytes: number,
+    torn: boolean,
+    session: string,
+  ) {
     this.path = path;
     this.maxBytes = maxBytes;
     this.bytes = bytes;
     this.torn = torn;
+    this.session = session;
   }
 
   /**
    * Open (create if missing) the audit file, verifying it is writable now so
    * an unwritable path fails at boot rather than on the first write.
    */
-  static open(config: AuditConfig): AuditLog {
+  static open(config: AuditConfig, opts: { session?: string } = {}): AuditLog {
     let bytes = 0;
     try {
       bytes = statSync(config.path).size;
@@ -116,7 +130,13 @@ export class AuditLog {
       bytes = 0;
     }
     appendFileSync(config.path, '');
-    return new AuditLog(config.path, config.maxBytes, bytes, endsTorn(config.path, bytes, false));
+    const torn = endsTorn(config.path, bytes, false);
+    return new AuditLog(config.path, config.maxBytes, bytes, torn, opts.session ?? SESSION_ID);
+  }
+
+  /** Set the MCP client name once the `initialize` handshake has given it. */
+  setClient(client: string | null): void {
+    this.client = client;
   }
 
   /**
@@ -126,7 +146,7 @@ export class AuditLog {
    * only if the size moved since our last write. See `truncateTo` on failure.
    */
   record(rec: AuditRecord): void {
-    const line = `${JSON.stringify(rec)}\n`;
+    const line = `${JSON.stringify({ ...rec, session: this.session, client: this.client })}\n`;
     const next = (this.torn ? 1 : 0) + Buffer.byteLength(line);
     if (this.bytes > 0 && this.bytes + next > this.maxBytes) {
       renameSync(this.path, `${this.path}.1`);

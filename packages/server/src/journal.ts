@@ -19,9 +19,11 @@ import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { contentHash } from './content-hash.js';
+import { syncDir } from './dir-sync.js';
 import { envFlag } from './env.js';
 import type { Logger } from './log.js';
 import { parseSize } from './log.js';
+import { SESSION_ID } from './session.js';
 import { writeAll } from './write-all.js';
 
 /**
@@ -33,11 +35,13 @@ import { writeAll } from './write-all.js';
  * states dedupe for free) and appends one JSONL line to
  * `<vault>/.seekstone/history/manifest.jsonl`:
  *
- *   { seq, ts, tool, files: [{ path, preHash, postHash }], undoOf? }
+ *   { seq, ts, tool, files: [{ path, preHash, postHash }], undoOf?, session, client }
  *
  * `preHash: null` = the file did not exist before (a create); `postHash:
  * null` = it does not exist after (a delete or move-away). Only pre-images
- * are stored — the post-state is what is on disk.
+ * are stored — the post-state is what is on disk. `session` is the ID of the
+ * server process that wrote the row (`session.ts`) and `client` the MCP
+ * client name it was given (null when none). Older rows have neither.
  *
  * Durability: blobs and the manifest line are fsync'd before the tool is
  * allowed to touch the vault. A crash after the journal commit but before
@@ -78,6 +82,21 @@ export interface JournalEntry {
   files: JournalFile[];
   /** For undo entries: the seq this entry reverted. */
   undoOf?: number;
+  /** ID of the server process that wrote the row. Absent on rows from before SHA-654. */
+  session?: string;
+  /** That process's MCP client name; null when it had none. Absent on older rows. */
+  client?: string | null;
+}
+
+/**
+ * The tool name of a void row: it stands in for a row whose append failed
+ * and was rolled back, and keeps that row's seq so it is never reused.
+ */
+export const VOID_TOOL = 'void';
+
+/** True for a void row (`VOID_TOOL`, no files): a failed write that changed nothing. */
+export function isVoid(entry: JournalEntry): boolean {
+  return entry.tool === VOID_TOOL && entry.files.length === 0;
 }
 
 /** A listed entry: the manifest row plus whether its pre-images are still on disk. */
@@ -88,6 +107,16 @@ export interface JournalListRow {
   paths: string[];
   undoable: boolean;
   undoOf?: number;
+  /** Null for rows written before sessions were recorded. */
+  session: string | null;
+  client: string | null;
+}
+
+export interface JournalListOptions {
+  limit?: number;
+  path?: string;
+  session?: string;
+  visible?: (path: string) => boolean;
 }
 
 export interface JournalConfig {
@@ -120,6 +149,8 @@ function newToken(): string {
 }
 /** Lock and claim files this process created and then gave up on (by exact identity). */
 const abandoned = new Set<string>();
+/** The last file abandoned at each path, for when a later read of it fails. */
+const lastAbandoned = new Map<string, LockSnapshot>();
 
 /**
  * Read the journal settings from env. Returns undefined when the journal is
@@ -141,7 +172,8 @@ const TMP_TAG = `${process.pid}${randomBytes(4).toString('hex')}`;
 let tmpCount = 0;
 
 /**
- * Write `content` to `dest` durably: temp file, fsync, rename over. Each call
+ * Write `content` to `dest` durably: temp file, fsync, rename over, fsync
+ * the folder (`syncDir`; not on Windows). Each call
  * gets its own temp file, created exclusively, because another server
  * process may be storing the same blob at the same moment. On failure we
  * remove only the temp file this call created. Sync calls, like
@@ -162,6 +194,8 @@ function writeDurable(dest: string, content: string): void {
     unlinkLock(tmp);
     throw err;
   }
+  // Without this, a power cut can lose the rename (SHA-652).
+  syncDir(dirname(dest));
 }
 
 /**
@@ -198,6 +232,10 @@ export interface JournalTxn {
 
 export class Journal {
   readonly config: JournalConfig;
+  /** This process's session ID, stamped on every row it commits. */
+  readonly session: string;
+  /** The MCP client's name once `initialize` has run; null before, or when it sent none. */
+  private client: string | null = null;
   private readonly dir: string;
   private readonly blobDir: string;
   private readonly manifestPath: string;
@@ -233,9 +271,11 @@ export class Journal {
     vaultRoot: string,
     config: JournalConfig,
     blobSizes: Map<string, number>,
+    session: string,
     log?: Logger,
   ) {
     this.config = config;
+    this.session = session;
     this.dir = join(vaultRoot, HISTORY_DIR);
     this.blobDir = join(this.dir, 'blobs');
     this.manifestPath = join(this.dir, 'manifest.jsonl');
@@ -250,7 +290,7 @@ export class Journal {
   static async open(
     vaultRoot: string,
     config: JournalConfig,
-    opts: { log?: Logger } = {},
+    opts: { log?: Logger; session?: string } = {},
   ): Promise<Journal> {
     const dir = join(vaultRoot, HISTORY_DIR);
     const blobDir = join(dir, 'blobs');
@@ -265,7 +305,7 @@ export class Journal {
         /* vanished between readdir and stat — treat as absent */
       }
     }
-    const journal = new Journal(vaultRoot, config, blobSizes, opts.log);
+    const journal = new Journal(vaultRoot, config, blobSizes, opts.session ?? SESSION_ID, opts.log);
     await journal.enqueue(() => journal.load());
     journal.opened = true;
     // A torn last line from a crash: not listed; the next commit cuts it off.
@@ -486,26 +526,30 @@ export class Journal {
     };
   }
 
-  /** Newest-first rows for `list_writes`. */
+  /** Set the MCP client name once the `initialize` handshake has given it. */
+  setClient(client: string | null): void {
+    this.client = client;
+  }
+
   /**
-   * Newest-first metadata rows. `visible` hides entries that touched any path
-   * it rejects (the read scope, SHA-291 D3); hidden entries don't count
-   * toward `total` either.
+   * Newest-first metadata rows for `list_writes`. `visible` hides entries that
+   * touched any path it rejects (the read scope, SHA-291 D3); hidden entries
+   * don't count toward `total` either. `session` keeps only that session's rows.
    */
-  list(opts: { limit?: number; path?: string; visible?: (path: string) => boolean } = {}): {
+  list(opts: JournalListOptions = {}): {
     writes: JournalListRow[];
     total: number;
   } {
     const limit = opts.limit ?? 20;
-    const { path, visible } = opts;
-    const filtered =
-      path === undefined && visible === undefined
-        ? this.entries
-        : this.entries.filter(
-            (e) =>
-              (path === undefined || e.files.some((f) => f.path === path)) &&
-              (visible === undefined || e.files.every((f) => visible(f.path))),
-          );
+    const { path, session, visible } = opts;
+    // Void rows are failed writes that changed nothing: never listed.
+    const filtered = this.entries.filter(
+      (e) =>
+        !isVoid(e) &&
+        (path === undefined || e.files.some((f) => f.path === path)) &&
+        (session === undefined || e.session === session) &&
+        (visible === undefined || e.files.every((f) => visible(f.path))),
+    );
     const writes: JournalListRow[] = [];
     for (let i = filtered.length - 1; i >= 0 && writes.length < limit; i--) {
       const e = filtered[i] as JournalEntry;
@@ -515,6 +559,8 @@ export class Journal {
         tool: e.tool,
         paths: e.files.map((f) => f.path),
         undoable: this.isUndoable(e),
+        session: e.session ?? null,
+        client: e.client ?? null,
       };
       if (e.undoOf !== undefined) row.undoOf = e.undoOf;
       writes.push(row);
@@ -547,6 +593,7 @@ export class Journal {
     const cancelled = new Set<number>();
     for (let i = this.entries.length - 1; i >= 0; i--) {
       const e = this.entries[i] as JournalEntry;
+      if (isVoid(e)) continue;
       if (visible && !e.files.every((f) => visible(f.path))) continue;
       if (cancelled.has(e.seq)) continue;
       if (e.undoOf !== undefined) {
@@ -683,6 +730,8 @@ export class Journal {
     }
     const entry: JournalEntry = { seq: this.nextSeq, ts: new Date().toISOString(), tool, files };
     if (undoOf !== undefined) entry.undoOf = undoOf;
+    entry.session = this.session;
+    entry.client = this.client;
     // A torn last line (a failed or crashed append) is cut off first, under
     // the lock: completing it with a newline could turn it into a valid row
     // that duplicates this entry's seq.
@@ -695,8 +744,9 @@ export class Journal {
       appendDurable(this.manifestPath, line);
     } catch (err) {
       // Part of the line, or all of it, may be on disk, and the caller won't
-      // write the note. Cut it off so it never loads as committed.
-      this.rollBackAppend();
+      // write the note. Replace it so it never loads as committed. Nothing is
+      // evicted: no write landed. The next successful commit applies the caps.
+      this.rollBackAppend(entry);
       throw err;
     }
     this.manifestOffset += line.length;
@@ -718,13 +768,36 @@ export class Journal {
 
   /**
    * Called with the lock held, after a failed append. Never throws: the
-   * caller reports the append's error. The cut is fsynced, or a crash could
-   * bring the row back.
+   * caller reports the append's error. The failed row (always the last line)
+   * is cut off and replaced by a void row with the same seq, so no process
+   * hands that seq out again, even one that listed the failed row or an
+   * older server (a void row is a valid entry with no files). The result is
+   * fsynced, or a crash could bring the row back. If the void row can't be
+   * written, the cut alone stays and the seq is free again.
    */
-  private rollBackAppend(): void {
+  private rollBackAppend(failed: JournalEntry): void {
+    // `undoOf` its own seq: an older server's default undo skips it as an undo.
+    const { seq, ts } = failed;
+    const entry: JournalEntry = { seq, ts, tool: VOID_TOOL, files: [], undoOf: seq };
+    const line = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
     try {
       const fd = openSync(this.manifestPath, 'r+');
       try {
+        ftruncateSync(fd, this.manifestOffset);
+        try {
+          writeAll(fd, line, { written: 0 }, this.manifestOffset);
+          fsyncSync(fd);
+          this.manifestOffset += line.length;
+          this.lastLine = line;
+          this.nextSeq++;
+          this.entries.push(entry);
+          return;
+        } catch (err) {
+          this.log?.warn('journal: could not write a void row to roll back a failed append', {
+            error: String(err),
+          });
+        }
+        // No partial void row may stay: it would be a torn line.
         ftruncateSync(fd, this.manifestOffset);
         fsyncSync(fd);
       } finally {
@@ -757,8 +830,11 @@ export class Journal {
    * a lock or claim file and writing its token never uses that file: a
    * waiter may already be removing it. It records the file as abandoned
    * (this process then treats it as gone), removes it if it can, and tries
-   * again. A creator that wrote in time is safe: no waiter could have judged
-   * its file stale before the token appeared.
+   * again. If the deadline has passed by then, it still retries removing an
+   * abandoned lock for up to half of LOCK_STALE_MS before it gives up: the
+   * lock carries its live pid, and other processes would wait on it. A
+   * creator that wrote in time is safe: no waiter could have judged its file
+   * stale before the token appeared.
    *
    * Removing a lock by path is racy on its own: two waiters can judge the
    * same dead lock, and the slower one would delete the lock the faster one
@@ -790,6 +866,18 @@ export class Journal {
       }
       // Every pass checks the deadline, immediate retries included.
       if (Date.now() > deadline) {
+        // A lock we abandoned carries our live pid, so other processes would
+        // wait on it until we write again or exit. Remove it before giving up.
+        // retryNow doesn't mean it is gone: the pass may have cleared only a
+        // dead claim on it. A failed read proves nothing either, so then we
+        // try the last lock we abandoned; the removal rechecks its identity.
+        const mine = seen ? abandoned.has(seen.exact) && seen : lastAbandoned.get(this.lockPath);
+        const err = mine ? await removeAbandoned(this.lockPath, mine) : undefined;
+        if (err !== undefined) {
+          this.log?.warn('journal: could not remove the history lock this process abandoned', {
+            error: String(err),
+          });
+        }
         throw new Error(
           `journal: timed out waiting for the history lock ${this.lockPath} (held by ${seen?.body || 'unknown'}). ` +
             'If that process is not a running seekstone server, stop every seekstone server that shares this vault, then delete the file.',
@@ -921,6 +1009,7 @@ function abandon(path: string, fd: number, cleanUp: boolean): void {
     if (snap && snap.key === fileKey(fstatSync(fd, { bigint: true }))) {
       mine = snap;
       abandoned.add(snap.exact);
+      lastAbandoned.set(path, snap);
     }
   } finally {
     closeSync(fd);
@@ -933,6 +1022,44 @@ function abandon(path: string, fd: number, cleanUp: boolean): void {
       /* left for the next attempt, or for age-based recovery */
     }
   }
+}
+
+/**
+ * Keep trying to remove a lock this process abandoned, for up to half of
+ * LOCK_STALE_MS. A removal fails while another process holds the claim for
+ * it, and a claim is held only for one read and one unlink, so this usually
+ * succeeds within a retry or two. It stops once the file at `path` is gone
+ * or is no longer the one we abandoned (`removeIfUnchanged` can return true
+ * without removing anything, when the claim vanished under it). An attempt
+ * that throws is retried too. If the file may still be there when time runs
+ * out, returns why (the last error), so the caller can log it and still
+ * report its own timeout.
+ */
+async function removeAbandoned(path: string, seen: LockSnapshot): Promise<unknown> {
+  const until = performance.now() + LOCK_STALE_MS / 2;
+  let failed: unknown;
+  for (;;) {
+    try {
+      removeIfUnchanged(path, seen);
+      if (!stillAbandoned(path, seen)) return undefined;
+    } catch (err) {
+      failed = err;
+    }
+    if (performance.now() >= until)
+      return failed ?? `still there after ${LOCK_STALE_MS / 2} ms of retries`;
+    await sleep(LOCK_RETRY_MS);
+  }
+}
+
+/**
+ * True if `path` may still be the file we abandoned. A file that can't be
+ * read for now proves nothing, so it counts while its identity still matches.
+ */
+function stillAbandoned(path: string, seen: LockSnapshot): boolean {
+  const now = inspectLock(path);
+  if (now) return now.exact === seen.exact;
+  const st = statSync(path, { bigint: true, throwIfNoEntry: false });
+  return st !== undefined && fileKey(st) === seen.key;
 }
 
 /** True if the blob at `path` exists and its bytes hash to `hash`. */

@@ -11,6 +11,7 @@ import {
 import { AuditLog, resolveAuditConfig } from './audit.js';
 import { helpText, initHelpText, parseCliIntent } from './cli-args.js';
 import type { ServerContext } from './context.js';
+import { setDirSyncLog } from './dir-sync.js';
 import { dispatch } from './dispatch.js';
 import { flagWarnings, normalizeEnv } from './env.js';
 import { buildIndex, logBuildProgress } from './index/build.js';
@@ -24,6 +25,7 @@ import { scopeWarnings } from './scope-warnings.js';
 import { materializeBundledModel } from './semantic/bundled-model.js';
 import { resolveSemanticConfig } from './semantic/config.js';
 import { Semantic } from './semantic/state.js';
+import { clientName, SESSION_ID } from './session.js';
 import { HISTORY_OFF_MESSAGE, historyCrossesLink } from './symlinks.js';
 import { visibleTools } from './tool-list.js';
 import { startWatcher } from './watcher.js';
@@ -75,6 +77,7 @@ if (intent === 'fetch-model') {
 const envWarnings = [...normalizeEnv(process.env), ...flagWarnings(process.env)];
 const log = createLogger();
 for (const w of envWarnings) log.warn(w);
+setDirSyncLog(log);
 
 // Long-lived stdio session: keep the server alive (and its in-memory index)
 // on a stray unhandled rejection rather than crashing the user's session.
@@ -96,7 +99,7 @@ if (policy.writeGlobs) log.info('write paths scoped', { globs: policy.writeGlobs
 if (policy.readGlobs) log.info('read paths scoped', { globs: policy.readGlobs });
 
 log.info('building index', { vault: vaultRoot });
-const { index, notes, backlinks, attachments, buildMs } = await buildIndex(
+const { index, notes, backlinks, attachments, unresolved, buildMs } = await buildIndex(
   vaultRoot,
   readScopeWalk(policy),
   (e) => logBuildProgress(log, e),
@@ -110,6 +113,7 @@ const ctx: ServerContext = {
   generation: 0,
   backlinks,
   attachments,
+  unresolved,
   policy,
 };
 
@@ -126,7 +130,7 @@ if (historyLinked) {
   log.error(HISTORY_OFF_MESSAGE);
 } else if (journalCfg && !policy.readOnly) {
   try {
-    ctx.journal = await Journal.open(vaultRoot, journalCfg, { log });
+    ctx.journal = await Journal.open(vaultRoot, journalCfg, { log, session: SESSION_ID });
     log.info('write journal ready', {
       entries: ctx.journal.list({ limit: 1 }).total,
       maxBytes: journalCfg.maxBytes,
@@ -146,7 +150,7 @@ if (historyLinked) {
 const auditCfg = resolveAuditConfig(process.env);
 if (auditCfg) {
   try {
-    ctx.audit = AuditLog.open(auditCfg);
+    ctx.audit = AuditLog.open(auditCfg, { session: SESSION_ID });
     log.info('audit log ready', { file: auditCfg.path, maxBytes: auditCfg.maxBytes });
   } catch (err) {
     log.error(
@@ -195,6 +199,14 @@ const server = new Server(
   { name: 'seekstone', version: VERSION },
   { capabilities: { tools: {} }, instructions },
 );
+
+// Journal rows and audit records name the client from here on; before the
+// handshake completes, and for a client that sent no name, it is null.
+server.oninitialized = () => {
+  const client = clientName(server.getClientVersion());
+  ctx.journal?.setClient(client);
+  ctx.audit?.setClient(client);
+};
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: visibleTools(ctx.policy),

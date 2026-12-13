@@ -7,8 +7,8 @@
     {
       "mode": "read-write",
       "toolCount": 26,
-      "totalBytes": 26196,
-      "totalTokens": 5765,
+      "totalBytes": 26291,
+      "totalTokens": 5786,
       "instructionsBytes": 0,
       "instructionsTokens": 0,
       "prompts": {
@@ -128,6 +128,11 @@
           "tokens": 148
         },
         {
+          "name": "list_writes",
+          "bytes": 675,
+          "tokens": 147
+        },
+        {
           "name": "outline_note",
           "bytes": 732,
           "tokens": 145
@@ -136,11 +141,6 @@
           "name": "append_note",
           "bytes": 630,
           "tokens": 139
-        },
-        {
-          "name": "list_writes",
-          "bytes": 580,
-          "tokens": 126
         },
         {
           "name": "list_notes",
@@ -162,8 +162,8 @@
     {
       "mode": "read-only",
       "toolCount": 15,
-      "totalBytes": 15090,
-      "totalTokens": 3340,
+      "totalBytes": 15185,
+      "totalTokens": 3361,
       "instructionsBytes": 0,
       "instructionsTokens": 0,
       "prompts": {
@@ -233,14 +233,14 @@
           "tokens": 148
         },
         {
+          "name": "list_writes",
+          "bytes": 675,
+          "tokens": 147
+        },
+        {
           "name": "outline_note",
           "bytes": 732,
           "tokens": 145
-        },
-        {
-          "name": "list_writes",
-          "bytes": 580,
-          "tokens": 126
         },
         {
           "name": "list_notes",

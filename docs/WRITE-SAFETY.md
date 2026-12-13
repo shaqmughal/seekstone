@@ -125,10 +125,18 @@ atomic renames rather than temp-file writes; `move_note`'s link rewrites in
 referencing notes are each individually atomic. This is per-file crash-safety,
 not a multi-file transaction.)
 
-Not guaranteed: that the rename itself survives a power loss. The directory
-entry is not fsynced after the rename, so after a power cut the note can
-still hold its old content even though the write returned. It is never torn
-either way. (Tracked as SHA-576.)
+On Linux, the note's folder is fsynced after the rename too (SHA-652). A
+successful write then survives a power cut as far as a plain `fsync`
+guarantees, except a write into a folder not yet synced to its parent (such
+as one `create_note` just made) or a `move_note` or trash rename. If the
+folder fsync fails for any reason (some file systems return `EINVAL`), the
+write still succeeds, because the rename has already happened, and the
+server logs it once per folder at `debug`; there the old content can come
+back after a power cut. macOS and Windows don't fsync the folder, so there
+the note can hold its old content after a power cut. On Windows, Node can't
+open a folder for fsync. On macOS's APFS a folder fsync costs about 5 ms per
+write (a journaled write needs two), and plain `fsync` there doesn't flush
+the drive cache anyway. On every platform, it's never torn.
 
 Each write uses its own temp file next to the note, named
 `.<note>.<process tag><counter>.seekstone-tmp` and created exclusively. Two
@@ -139,8 +147,9 @@ the index walk never treats the `.seekstone-tmp` extension as a note.
 
 - Proven by: [`atomic-write.test.ts`](../packages/server/src/atomic-write.test.ts)
   (the open, write, sync, close, rename order; a failed sync keeps the old
-  note; one exclusive temp file per call) and every write-tool test asserting
-  exact post-write bytes.
+  note; one exclusive temp file per call; the folder fsync after the rename on
+  Linux only, and a failed folder fsync still
+  succeeding) and every write-tool test asserting exact post-write bytes.
 
 ### 5. Creates never clobber
 
@@ -292,8 +301,16 @@ the read scope).
 Before any write tool changes a byte, it journals the **pre-image of every
 file it is about to touch** under `<vault>/.seekstone/history/` —
 content-addressed blobs (identical states are stored once) plus a JSONL
-manifest row `{ seq, ts, tool, files: [{ path, preHash, postHash }] }`.
-`list_writes` lists the journal; `undo_write` restores byte-identically. A
+manifest row `{ seq, ts, tool, files: [{ path, preHash, postHash }], session,
+client }`. `session` names the session that wrote the row: one run of the
+server process, identified by 8 hex characters the server picks at startup.
+One Claude Desktop process serves many chats, so a session is the process,
+not a chat. `client` is the name the MCP client sent in `initialize`, or
+`null` if it sent none or the write came before the handshake finished. Rows
+written before these fields existed list with `session: null` and
+`client: null` and can still be undone.
+`list_writes` lists the journal (`session: "current"` or an ID lists one
+session's writes); `undo_write` restores byte-identically. A
 multi-file `move_note` or `rename_heading` is journaled under one `seq`, and
 its undo restores every file in it (the note *and* every link rewrite); a
 `delete_note` is restored even when it was `permanent: true`. Undo is CAS
@@ -318,24 +335,35 @@ redoes it; the default target skips undo entries, so repeated undos walk
 backwards through history.
 
 Crash window: the blob **and** the manifest row are fsync'd before the vault
-write starts. A crash after the journal commit but before the vault write
+write starts. On Linux the blob folder is fsynced after each blob
+rename (SHA-652; not on macOS or Windows; within plain `fsync`'s limits, §4), but not
+the `history/` folders `Journal.open` makes or a new `manifest.jsonl`'s entry,
+so until those reach disk a power cut can keep a note and lose its undo history.
+A crash after the journal commit but before the vault write
 leaves an entry whose `postHash` does not match disk — `undo_write` reports
 that as a conflict rather than restoring blindly. A journal write failure
 aborts the vault write: while the journal is enabled, an unjournalable write
 does not proceed. A write whose journal row can't be recorded fails and
-leaves no row: a failed append is cut back off the manifest before the error
-is returned, and the cut is fsynced. If even that cut fails, the row may stay,
-and the server logs a warning. The next write reuses the cut row's `seq`.
-Another server sharing the vault that read the manifest while the row was on
-disk can still list it, and its `undo_write` for that `seq` then finds the
-new write in its place. If the new row is the same length as the cut one, the
-undo reports a conflict. If not, and the new write has landed, the undo
-reverts that write, which may belong to another agent. This needs a failed
-fsync plus a read by another process within microseconds, and the undo is
-journaled, so it can be redone. Every server that shares a vault must run a
-version with this rollback. An older one that read the cut row can write it
-back when it compacts the manifest and drop a real write's history, so stop
-every server sharing a vault before upgrading. Retention has two caps, and they evict differently. Over
+leaves no row: a failed append is cut back off the manifest and replaced by
+a void row with the same `seq`, `{ seq, ts, tool: "void", files: [], undoOf:
+seq }`, before the error is returned, and the result is fsynced. No server
+on a version with this rollback (0.28.0 or later) hands that `seq` out
+again. `list_writes` doesn't show void rows, the default `undo_write` skips
+them, and `undo_write({ seq })` on one reports `nothing_to_undo`. A failed
+write evicts nothing. Void rows count toward `SEEKSTONE_HISTORY_MAX_ENTRIES`
+like any row, as older servers count them, and the next successful write
+applies the caps, so a run of failed writes can leave the manifest over the
+cap until then, and can then push old entries out. A server older than void
+rows reads one as an undo entry, so its default undo skips it, but its
+`undo_write({ seq })` on that number restores nothing and reports success. A
+server older than 0.28.0 is worse: if it read a failed row before the cut,
+it can write it back when it compacts the manifest and drop a real write's
+history. Upgrade every server that shares a vault, and stop them all before
+upgrading. If the void row can't be written, or the server stops before
+writing it, the cut alone stays; the next write then reuses that `seq`, and
+another server that listed the failed row could have its `undo_write` for
+that `seq` find the new write. If even the cut fails, the row may stay, and
+the server logs a warning. Retention has two caps, and they evict differently. Over
 `SEEKSTONE_HISTORY_MAX_SIZE` (default 50 MB of stored pre-images), the oldest
 entries' pre-images are deleted but their rows stay, listed with
 `undoable: false`; the entry just committed is never evicted this way. The
@@ -375,10 +403,16 @@ can make one. `.seekstone/` is excluded from indexing and search like
 holds `.seekstone/history/manifest.lock`, and a waiting process removes that
 lock only when its owner's pid on the same host has exited (or, where that
 can't be checked, when the lock file is over 30 seconds old). A live owner
-keeps the lock however long it pauses. Two limits follow: if a crashed lock
+keeps the lock however long it pauses. Three limits follow: if a crashed lock
 holder's pid is reused by another process, writes fail after 60 seconds with an
-error that names the lock file; and a lock held from another host is reclaimed
-after 30 seconds, even if its owner is only paused. Before deleting the lock
+error that names the lock file; a lock held from another host is reclaimed
+after 30 seconds, even if its owner is only paused; and if the system clock
+steps forward by 30 seconds or more while a process is between creating the
+lock file and writing its token, another process can treat the lock as stale
+and take it, and both may commit at once. Closing that last gap would take an
+extra file and a `link()` call on every write, and `link()` doesn't work on
+FAT or exFAT, so it is left open: such a clock step is rare, and the window is
+one create and one write long. Before deleting the lock
 file by hand, stop every seekstone server that shares the vault: a server that
 is still running may have taken the lock again in the meantime. This
 complements git and Obsidian's File Recovery — it is the recovery path the
@@ -398,14 +432,19 @@ agent itself can drive.
   (shared journal, lock takeover and waiting) and
   [`journal-short-write.test.ts`](../packages/server/src/journal-short-write.test.ts)
   (short and failed manifest writes),
+  [`journal-dir-sync.test.ts`](../packages/server/src/journal-dir-sync.test.ts)
+  (the blob folder fsync after the rename on Linux only, and a failed one still committing),
   [`journal-blobs.test.ts`](../packages/server/src/journal-blobs.test.ts)
   (a damaged pre-image is rewritten, and the byte cap counts real sizes even
   after a repair in another process whose row was rolled back, or damage
   outside Seekstone),
   [`journal-rollback.test.ts`](../packages/server/src/journal-rollback.test.ts)
-  (a failed append leaves no row, another process that read the row
-  rereads the manifest before it writes, a failed compaction doesn't fail
-  the write), and the harness `undo-roundtrip` op — a
+  (a failed append leaves only a void row that keeps its `seq`, another
+  process that read the row rereads the manifest before it writes, a failed
+  compaction doesn't fail the write),
+  [`boot-session.test.ts`](../packages/server/src/boot-session.test.ts) (two
+  server processes stamp different sessions and the client name, `list_writes`
+  filters by session, an older row lists with nulls and can be undone), and the harness `undo-roundtrip` op — a
   write through the server, then `undo_write`, must leave the note
   byte-identical to its original. `journal.test.ts` covers both caps: the
   byte cap marks rows `undoable: false`, and the entry cap drops rows and
@@ -416,7 +455,9 @@ agent itself can drive.
 With `SEEKSTONE_AUDIT_FILE` set, the dispatcher appends one JSONL record for
 **every write-tool call** — successful or refused — after the call completes:
 `{ v: 1, ts, tool, outcome, durationMs, seq?, files: [{ path, hashBefore,
-hashAfter }], ...opDetail, error? }`. `outcome` is one of `ok`,
+hashAfter }], ...opDetail, error?, session, client }`. `session` and `client`
+are the same values the journal stamps on its rows (§9), so a record can be
+matched to the server run and client that made it. `outcome` is one of `ok`,
 `hash_conflict`, `undo_conflict`, `policy_denied`, or `error`, so the trail
 shows *attempts*, not just changes — a policy-denied write is exactly what a
 user auditing an agent wants to see. The hashes are the same sha-256 values

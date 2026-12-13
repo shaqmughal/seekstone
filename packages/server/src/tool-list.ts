@@ -779,6 +779,10 @@ export const ALL_TOOLS = [
           type: 'string',
           description: 'Only entries that touched this vault-relative path.',
         },
+        session: {
+          type: 'string',
+          description: 'Only entries from this session id, or "current".',
+        },
       },
     },
   },

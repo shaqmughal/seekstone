@@ -10,7 +10,7 @@ import {
   removeNoteBacklinks,
   restoreInboundRefs,
 } from './backlinks.js';
-import { bumpGeneration } from './generation.js';
+import { bumpGeneration, cachedResolveMaps } from './generation.js';
 import type { IndexedNote } from './types.js';
 
 /** Build an IndexedNote from a vault-relative path and raw file content. */
@@ -101,6 +101,16 @@ export function removeDoc(
   ctx.index.discard(path);
   ctx.notes.delete(path);
   if (opts.parkInbound === false) return;
+  // Links to the note now resolve to nothing or to a same-named note, so
+  // re-register each linker: its unresolved list and the fallback's refs.
+  const linkers = ctx.backlinks.get(path)?.map((r) => r.path) ?? [];
+  const maps = linkers.length > 0 ? cachedResolveMaps(ctx) : undefined;
+  for (const src of linkers) {
+    const doc = ctx.notes.get(src);
+    if (doc === undefined) continue;
+    removeNoteBacklinks(ctx, src, maps);
+    addNoteBacklinks(ctx, src, doc.raw, maps);
+  }
   // Parked even with no inbound refs: a link added while the note is gone
   // must count when it comes back. The refs are re-read then, not kept.
   ctx.backlinks.delete(path);
