@@ -75,6 +75,15 @@ describe('context_pack resolve maps', () => {
     expect(buildResolveMaps).not.toHaveBeenCalled();
     expectCachedMaps(resolveLink, 4);
   });
+
+  it('builds no maps when no seed note has an outgoing link', () => {
+    // alpha.md and beta.md match and link nowhere. hub.md links to them but
+    // doesn't match, so it only comes in as a backlink neighbor.
+    const pack = contextPack(ctx, { query: 'plain', budgetBytes: 4096 });
+    expect(pack.excerpts.map((e) => e.path).sort()).toEqual(['alpha.md', 'beta.md']);
+    expect(buildResolveMaps).not.toHaveBeenCalled();
+    expect(resolveLink).not.toHaveBeenCalled();
+  });
 });
 
 describe('resolve_note resolve maps', () => {
@@ -127,5 +136,18 @@ describe('rename_heading resolve maps', () => {
     const calls = vi.mocked(resolveLink).mock.calls;
     expect(calls.filter((c) => c[2] === maps)).toHaveLength(TOOL_RESOLVES);
     for (const call of calls) expect(call[2]).toBeDefined();
+  });
+
+  it('builds no maps when no link points at the renamed heading', async () => {
+    // alpha.md has no links of its own, and hub.md's [[alpha]] has no heading
+    // fragment, so nothing needs resolving and the refresh has nothing to do.
+    const result = await renameHeading(ctx, {
+      path: 'alpha.md',
+      oldHeading: 'Alpha',
+      newHeading: 'Alpha Notes',
+    });
+    expect(result.linksRewritten).toBe(0);
+    expect(buildResolveMaps).not.toHaveBeenCalled();
+    expect(resolveLink).not.toHaveBeenCalled();
   });
 });

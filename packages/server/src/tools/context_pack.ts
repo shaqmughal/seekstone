@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { ServerContext } from '../context.js';
 import { extractExcerpt } from '../index/excerpt.js';
 import { cachedResolveMaps } from '../index/generation.js';
-import { resolveLink } from '../index/resolve.js';
+import { type ResolveMaps, resolveLink } from '../index/resolve.js';
 import type { SearchHit } from '../index/types.js';
 import { retrieve } from './search.js';
 
@@ -225,8 +225,9 @@ export function contextPack(ctx: ServerContext, input: ContextPackInput): Contex
     if (rel === 'backlink' && entry.line === undefined && line !== undefined) entry.line = line;
   };
   // Shared until the index changes: resolveLink without maps rebuilds them
-  // on every call.
-  const maps = cachedResolveMaps(ctx);
+  // on every call. Fetched at the first outgoing link, so seeds with no links
+  // don't build them on a cold cache.
+  let maps: ResolveMaps | undefined;
   for (const seed of seeds) {
     for (const ref of ctx.backlinks.get(seed) ?? []) {
       connect(ref.path, seed, 'backlink', ref.line);
@@ -234,6 +235,7 @@ export function contextPack(ctx: ServerContext, input: ContextPackInput): Contex
     const note = ctx.notes.get(seed);
     if (!note) continue;
     for (const link of extractLinksWithLines(note.raw)) {
+      maps ??= cachedResolveMaps(ctx);
       const target = resolveLink(link.target, ctx.notes, maps);
       if (target !== undefined) connect(target, seed, 'outlink');
     }
