@@ -804,15 +804,6 @@ export const ALL_TOOLS = [
           description:
             'Restore even if a file changed after the journaled write; the clobbered state is journaled first so nothing is lost. Defaults to false.',
         },
-        session: {
-          type: 'string',
-          description:
-            'Revert every write from one server session: current, last (the previous one), or an id from list_writes.',
-        },
-        dryRun: {
-          type: 'boolean',
-          description: 'Report what would be restored and what conflicts, without writing.',
-        },
       },
     },
   },

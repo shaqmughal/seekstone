@@ -31,7 +31,11 @@ export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): U
   // Union-find: the paths of one entry form one group, so a move's old path,
   // new path and relinked notes stay together.
   const parent = new Map<string, string>();
-  const find = (p: string): string => (parent.get(p) === p ? p : find(parent.get(p) as string));
+  const find = (p: string): string => {
+    let root = p;
+    while (parent.get(root) !== root) root = parent.get(root) as string;
+    return root;
+  };
   for (const e of entries) {
     for (const f of e.files) {
       const s = state.get(f.path);
@@ -46,17 +50,22 @@ export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): U
     }
   }
   const groups = new Map<string, string[]>();
-  for (const p of state.keys()) groups.set(find(p), [...(groups.get(find(p)) ?? []), p]);
+  for (const p of state.keys()) {
+    const root = find(p);
+    const group = groups.get(root);
+    if (group === undefined) groups.set(root, [p]);
+    else group.push(p);
+  }
 
   const plan: UndoPlan = { restore: [], skipped: [], notUndoable: [] };
   for (const paths of groups.values()) {
     const at = (p: string) => state.get(p) as NonNullable<ReturnType<typeof state.get>>;
     // Hidden names never reach the result; a group with none shown is left out.
-    const shown = paths.filter(io.visible);
+    const shown = paths.filter((p) => io.visible(p));
     const evicted = paths.filter(
       (p) => at(p).before !== null && !io.hasPreimage(at(p).before as string),
     );
-    if (shown.length < paths.length || !paths.every(io.writable)) {
+    if (shown.length < paths.length || !paths.every((p) => io.writable(p))) {
       if (shown.length > 0) plan.skipped.push({ paths: shown, reason: 'out_of_scope' });
     } else if (paths.some((p) => at(p).broken)) {
       plan.skipped.push({ paths, reason: 'chain_broken' });

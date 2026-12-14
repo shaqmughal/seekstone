@@ -88,6 +88,12 @@ describe('planSessionUndo', () => {
     });
   });
 
+  it('lists every entry that held an evicted pre-session state in a group', () => {
+    const es = log([1, ['A', 'a0', 'a1']], [2, ['A', 'a1', 'a2'], ['B', 'b0', 'b1']]);
+    const p = plan(es, {}, { hasPreimage: (h) => h === 'a1' });
+    expect(p.notUndoable).toEqual([{ paths: ['A', 'B'], seqs: [1, 2] }]);
+  });
+
   it('skips a group with a path outside the write scope as out_of_scope', () => {
     const p = plan(log(move(1, 'In/A', 'Out/A')), {}, { writable: (x) => x.startsWith('In/') });
     expect(p.skipped).toEqual([{ paths: ['In/A', 'Out/A'], reason: 'out_of_scope' }]);
@@ -111,5 +117,23 @@ describe('planSessionUndo', () => {
       { hasPreimage: () => false },
     );
     expect(p.skipped).toEqual([{ paths: ['A'], reason: 'chain_broken' }]);
+  });
+
+  it('reports out_of_scope before chain_broken, not_undoable and changed_since', () => {
+    const p = plan(
+      log([1, ['A', 'a0', 'a1']], [3, ['A', 'aX', 'a2']]),
+      { A: 'e' },
+      { hasPreimage: () => false, writable: () => false },
+    );
+    expect(p).toEqual({
+      restore: [],
+      skipped: [{ paths: ['A'], reason: 'out_of_scope' }],
+      notUndoable: [],
+    });
+  });
+
+  it('reports not_undoable before changed_since', () => {
+    const p = plan(log([1, ['A', 'a0', 'a1']]), { A: 'e' }, { hasPreimage: () => false });
+    expect(p).toEqual({ restore: [], skipped: [], notUndoable: [{ paths: ['A'], seqs: [1] }] });
   });
 });

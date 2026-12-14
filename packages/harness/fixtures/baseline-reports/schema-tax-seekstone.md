@@ -4,7 +4,7 @@ What a client can load into context when a session starts, before any tool is ca
 
 | Mode | Tools | Tool list | Tokens (approx) | Instructions | Prompts | Resources |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Read-write (default) | 26 | 25.9 KB | 5,842 | none | none | none |
+| Read-write (default) | 26 | 25.7 KB | 5,786 | none | none | none |
 | Read-only (`SEEKSTONE_READ_ONLY=1`) | 15 | 14.8 KB | 3,361 | none | none | none |
 
 ## Per tool — Read-write (default)
@@ -13,25 +13,25 @@ Most expensive first.
 
 | Tool | Bytes | Tokens (approx) | Share |
 | --- | ---: | ---: | ---: |
-| `query_notes` | 2,155 | 480 | 8.2% |
-| `read_notes` | 1,797 | 417 | 7.1% |
+| `query_notes` | 2,155 | 480 | 8.3% |
+| `read_notes` | 1,797 | 417 | 7.2% |
 | `context_pack` | 1,666 | 357 | 6.1% |
-| `patch_note` | 1,572 | 342 | 5.8% |
-| `list_tasks` | 1,356 | 324 | 5.5% |
+| `patch_note` | 1,572 | 342 | 5.9% |
+| `list_tasks` | 1,356 | 324 | 5.6% |
 | `replace_in_note` | 1,333 | 287 | 4.9% |
 | `read_note` | 1,223 | 273 | 4.7% |
-| `search` | 1,185 | 265 | 4.5% |
-| `update_task` | 1,150 | 259 | 4.4% |
-| `rename_heading` | 1,104 | 243 | 4.1% |
-| `undo_write` | 1,077 | 243 | 4.1% |
-| `move_note` | 1,104 | 230 | 3.9% |
-| `append_periodic_note` | 1,017 | 225 | 3.8% |
+| `search` | 1,185 | 265 | 4.6% |
+| `update_task` | 1,150 | 259 | 4.5% |
+| `rename_heading` | 1,104 | 243 | 4.2% |
+| `move_note` | 1,104 | 230 | 4.0% |
+| `append_periodic_note` | 1,017 | 225 | 3.9% |
 | `create_note` | 959 | 210 | 3.6% |
 | `get_periodic_note` | 878 | 193 | 3.3% |
 | `resolve_note` | 880 | 191 | 3.3% |
+| `undo_write` | 817 | 187 | 3.2% |
 | `delete_note` | 703 | 158 | 2.7% |
 | `patch_frontmatter` | 706 | 156 | 2.7% |
-| `list_tags` | 674 | 149 | 2.5% |
+| `list_tags` | 674 | 149 | 2.6% |
 | `get_backlinks` | 680 | 148 | 2.5% |
 | `list_writes` | 675 | 147 | 2.5% |
 | `outline_note` | 732 | 145 | 2.5% |
