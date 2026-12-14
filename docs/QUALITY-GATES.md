@@ -36,7 +36,7 @@ The gate runs when a PR is opened, pushed to, reopened, marked ready or labelled
 When the gate fails on a PR you expect to pass:
 
 - **Findings are open.** Fix them or answer in the thread, and resolve each thread. CodeRabbit approves when nothing blocking is left.
-- **No review of the latest commit.** Comment `@coderabbitai review`. CodeRabbit sometimes skips a commit, and it doesn't review while it's rate limited.
+- **No review of the latest commit.** Comment `@coderabbitai review`. CodeRabbit sometimes skips a commit, and it doesn't review while it's rate limited. On a factory PR the follow-up asks again on its own after a rate limit (see [Rate-limited reviews](#rate-limited-reviews)); other skips still need the comment.
 - **Overriding.** Add `review:override`. Remove it again if you change your mind; the gate reruns either way. CodeRabbit's `@coderabbitai approve` command doesn't work for a PR's own author (`allow_author_approval: false`).
 
 `pr-autoupdate.yml` also reruns when the review gate finishes, so a PR it skipped for a failing gate goes back in line once CodeRabbit approves.
@@ -165,6 +165,20 @@ The model comes from the ticket's Linear labels: `factory:opus` always gets Opus
 
 `factory.yml` opens every PR as a draft. `factory-followup.yml` runs `scripts/factory/followup.mjs` each time CI, CodeQL, CodSpeed or Quality rules finishes on a `factory/` branch, and when CodeRabbit's check finishes. The PR stays a draft until every required check has passed on the head commit and CodeRabbit has reviewed that commit. Skipped and neutral results count as passing. A CodeRabbit review counts when it is on the head commit (an approval, a request for changes or a plain comment review), or when its check on the head finished `success`, or `skipped` with "No files to review". Ready for review is also what moves the ticket to In Review. The review gate passes on a draft, so it doesn't hold the draft step up.
 
+### Rate-limited reviews
+
+CodeRabbit's open-source plan reviews about one commit an hour. A commit pushed inside that hour gets a CodeRabbit check that ends `neutral` with "Review rate limited", and CodeRabbit doesn't come back to it (SHA-698). For a factory PR, the follow-up decides `rerequest` when CodeRabbit's newest check on the head is rate limited and finished at least 60 minutes ago. The workflow then comments `@coderabbitai review` with `FACTORY_PR_TOKEN`, under a marker that names the head commit and the check run:
+
+```
+@coderabbitai review
+
+<!-- factory-rerequest sha=<head sha> run=<check run id> -->
+```
+
+- **Limits.** One request per rate-limited check run, and at most 3 per head commit. Past that the PR waits for a maintainer, and the reason says the cap was reached. Only markers posted by the PR's author count, so a forged marker can only hold a request back.
+- **Order.** `factory-blocked` and a running review round still mean nothing happens, and a failing required check on a draft still starts a fix run first. Factory PRs that are already ready for review get the request too.
+- **The hourly sweep.** No CI event follows a rate-limited check, so `followup.mjs --sweep` checks every open same-repo `factory/` PR and outputs only the one whose rate-limited check is oldest, or `action=none`. It never outputs a fix, a review round, ready or block. The schedule (`17 * * * *`) and the comment step in `factory-followup.yml` are added by hand in a separate ticket; until then `rerequest` does nothing.
+
 ### The local CodeRabbit review
 
 A new run that ends in `pr.md` gets a CodeRabbit review before the PR opens (SHA-659). The `local-review` job runs the pinned CodeRabbit CLI (`coderabbit review --agent --deep --base main`, the same policy as the PR review) on the agent's branch and adds a `## Local CodeRabbit review` section to `pr.md`. When it finds anything at Minor or above, the `review-fix` job gives the agent one more pass with the findings in `local-review.md`: it fixes the ones that hold up, explains the rest in that section, and must fix or block on Major and Critical findings. The PR then opens with the fixes in it, and the PR review and the review round follow as usual.
@@ -256,6 +270,6 @@ The next new run of that ticket starts from its newest saved branch, with `main`
 
 - A `factory` environment, limited to `main`, with secrets `CLAUDE_CODE_OAUTH_TOKEN`, `LINEAR_API_KEY`, `FACTORY_APP_PRIVATE_KEY`, `CODERABBIT_API_KEY` (a CodeRabbit API key; without it the local review is skipped) and `FACTORY_PR_TOKEN`.
 - Repo variables `FACTORY_APP_CLIENT_ID` and `FACTORY_APP_SLUG` for the factory GitHub App, which has contents and pull-request read/write on this repo only. The App pushes branches, posts the follow-up markers and marks PRs ready, because pushes made with the default token don't trigger CI.
-- `FACTORY_PR_TOKEN`: a fine-grained token from the maintainer's account, for this repo only, with Pull requests read and write. The deliver job uses it for one call, opening the PR, so the PR's author is the maintainer. CodeRabbit's open-source plan skips PRs authored by a bot without a paid review seat (SHA-697). The token expires after at most a year. When it does, deliver fails with "FACTORY_PR_TOKEN is not set" or a 401 and the branch is pushed with no PR: regenerate the token, update the secret, and re-run the failed job.
+- `FACTORY_PR_TOKEN`: a fine-grained token from the maintainer's account, for this repo only, with Pull requests read and write. The deliver job uses it to open the PR, so the PR's author is the maintainer. CodeRabbit's open-source plan skips PRs authored by a bot without a paid review seat (SHA-697). The follow-up workflow also uses it to post the `@coderabbitai review` comment after a rate limit (see [Rate-limited reviews](#rate-limited-reviews)), which is why only markers from the PR's author count. The token expires after at most a year. When it does, deliver fails with "FACTORY_PR_TOKEN is not set" or a 401 and the branch is pushed with no PR: regenerate the token, update the secret, and re-run the failed job.
 - The repo variable `FACTORY_ENABLED`.
 - In Linear: the `factory` label, the Todo, In Progress and Blocked statuses, and the "Factory Ticket" template (SHA-514).
