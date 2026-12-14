@@ -776,9 +776,7 @@ export class Journal {
    * written, the cut alone stays and the seq is free again.
    */
   private rollBackAppend(failed: JournalEntry): void {
-    // `undoOf` its own seq: an older server's default undo skips it as an undo.
-    const { seq, ts } = failed;
-    const entry: JournalEntry = { seq, ts, tool: VOID_TOOL, files: [], undoOf: seq };
+    const entry = voidRow(failed.seq, failed.ts);
     const line = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
     try {
       const fd = openSync(this.manifestPath, 'r+');
@@ -944,14 +942,88 @@ export class Journal {
       await dropBlobs(this.entries[i] as JournalEntry);
     }
     if (rewrite) {
-      const lines = this.entries.map((e) => `${JSON.stringify(e)}\n`);
-      writeDurable(this.manifestPath, lines.join(''));
-      const st = statSync(this.manifestPath);
-      this.manifestIno = exactIno(st.ino, () => statSync(this.manifestPath, { bigint: true }).ino);
-      this.manifestOffset = st.size;
-      this.lastLine = Buffer.from(lines.at(-1) ?? '', 'utf8');
+      this.rewriteManifest(this.entries);
       this.log?.debug('journal: manifest compacted', { entries: this.entries.length });
     }
+  }
+
+  /** Called with the lock held. Replace the manifest atomically with `entries`' rows. */
+  private rewriteManifest(entries: JournalEntry[]): void {
+    const lines = entries.map((e) => `${JSON.stringify(e)}\n`);
+    writeDurable(this.manifestPath, lines.join(''));
+    const st = statSync(this.manifestPath);
+    this.manifestIno = exactIno(st.ino, () => statSync(this.manifestPath, { bigint: true }).ino);
+    this.manifestOffset = st.size;
+    this.tailBytes = 0;
+    this.lastLine = Buffer.from(lines.at(-1) ?? '', 'utf8');
+  }
+
+  /**
+   * Replace row `seq` with a void row (same seq and ts), for a write that
+   * never landed: the re-check before the rename found the note changed
+   * (SHA-670). The last line is replaced in place; any other row by
+   * rewriting the manifest atomically, as compaction does. Never throws: if
+   * voiding fails it logs a warning and the row stays, which reads like a
+   * crash between the journal commit and the write (WRITE-SAFETY §9).
+   */
+  async voidEntry(seq: number): Promise<void> {
+    try {
+      await this.enqueue(() =>
+        this.withLock(async () => {
+          // As in `commit`: catch up with other processes first.
+          if (!this.lastLineOnDisk()) this.manifestIno = -1;
+          await this.load(this.tailBytes > 0);
+          const i = this.entries.findIndex((e) => e.seq === seq);
+          const row = this.entries[i];
+          if (row === undefined || isVoid(row)) return;
+          const entry = voidRow(seq, row.ts);
+          const last = `${JSON.stringify(row)}\n` === this.lastLine.toString('utf8');
+          if (last && i === this.entries.length - 1) {
+            this.replaceLastLine(entry);
+            this.entries[i] = entry;
+          } else {
+            const next = this.entries.slice();
+            next[i] = entry;
+            this.rewriteManifest(next);
+            this.entries = next;
+          }
+        }),
+      );
+    } catch (err) {
+      this.manifestIno = -1;
+      this.log?.warn('journal: could not void the row of a write that was not made', {
+        seq,
+        error: String(err),
+      });
+    }
+  }
+
+  /**
+   * Called with the lock held. Cut the last line (and any torn tail) and
+   * write `entry` there, fsynced. If that fails the old line is written back,
+   * since a cut alone would free its seq.
+   */
+  private replaceLastLine(entry: JournalEntry): void {
+    const start = this.manifestOffset - this.lastLine.length;
+    const line = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
+    const fd = openSync(this.manifestPath, 'r+');
+    try {
+      ftruncateSync(fd, start);
+      try {
+        writeAll(fd, line, { written: 0 }, start);
+      } catch (err) {
+        ftruncateSync(fd, start);
+        writeAll(fd, this.lastLine, { written: 0 }, start);
+        fsyncSync(fd);
+        throw err;
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    this.manifestOffset = start + line.length;
+    this.tailBytes = 0;
+    this.lastLine = line;
   }
 }
 
@@ -1216,9 +1288,14 @@ export async function journalWrite(
   path: string,
   pre: string | null,
   post: string | null,
-): Promise<void> {
-  if (!ctx.journal) return;
+): Promise<JournalEntry | undefined> {
+  if (!ctx.journal) return undefined;
   const txn = ctx.journal.begin(tool);
   await txn.add(path, pre, post);
-  await txn.commit();
+  return txn.commit();
+}
+
+/** SHA-662's void row for `seq`. `undoOf` its own seq: an older server's default undo skips it as an undo. */
+function voidRow(seq: number, ts: string): JournalEntry {
+  return { seq, ts, tool: VOID_TOOL, files: [], undoOf: seq };
 }

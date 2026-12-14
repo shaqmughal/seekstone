@@ -34,3 +34,24 @@ export function assertHashMatch(raw: string, prevHash: string, path: string): vo
     );
   }
 }
+
+/**
+ * The hash_conflict error for a write whose re-check before the rename found
+ * the note changed (`WriteConflictError`, SHA-670). A null hash means no file.
+ */
+export function writeConflict(
+  path: string,
+  expectedHash: string | null,
+  actualHash: string | null,
+): Error {
+  return new Error(
+    JSON.stringify({
+      error: 'hash_conflict',
+      stage: 'write',
+      path,
+      expected: expectedHash,
+      actual: actualHash,
+      hint: 'The note changed on disk while this write was in progress, and nothing was written. Re-read it and retry.',
+    }),
+  );
+}
