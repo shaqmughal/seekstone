@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { type FileHandle, open, readFile, rename, rm } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { type FileHandle, open, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { contentHash } from './content-hash.js';
 import { type DirSyncDeps, syncDir } from './dir-sync.js';
@@ -70,7 +71,7 @@ export async function atomicWrite(
       await fh.close();
     }
     await beforeRename?.();
-    if (expect !== undefined) await recheck(absPath, expect);
+    if (expect !== undefined) recheck(absPath, expect);
     await renameWithRetry(tmpPath, absPath, { renameFn });
   } catch (err) {
     // Don't leave the temp file in the vault when the write finally fails.
@@ -83,11 +84,12 @@ export async function atomicWrite(
 /**
  * Throw `WriteConflictError` unless `absPath` holds exactly `expect` (or,
  * for null, doesn't exist). A match costs a read and a compare, no hash.
+ * Sync, as in the journal: an async read costs four thread-pool round trips.
  */
-async function recheck(absPath: string, expect: string | null): Promise<void> {
+function recheck(absPath: string, expect: string | null): void {
   let actual: string | null;
   try {
-    actual = await readFile(absPath, 'utf8');
+    actual = readFileSync(absPath, 'utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     actual = null;
