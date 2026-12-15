@@ -962,7 +962,8 @@ export class Journal {
    * Replace row `seq` with a void row (same seq and ts), for a write that
    * never landed: the re-check before the rename found the note changed
    * (SHA-670). The last line is replaced in place; any other row by
-   * rewriting the manifest atomically, as compaction does. Never throws: if
+   * rewriting the manifest atomically, as compaction does. Pre-images only
+   * that row used are then removed. Never throws: if
    * voiding fails it logs a warning and the row stays, which reads like a
    * crash between the journal commit and the write (WRITE-SAFETY §9).
    */
@@ -987,6 +988,7 @@ export class Journal {
             this.rewriteManifest(next);
             this.entries = next;
           }
+          await this.dropOrphanBlobs(row);
         }),
       );
     } catch (err) {
@@ -995,6 +997,33 @@ export class Journal {
         seq,
         error: String(err),
       });
+    }
+  }
+
+  /**
+   * Called with the lock held, after `row` left the manifest. Remove the
+   * pre-images only `row` used: no row can restore them, and they would count
+   * against the byte cap until the history is cleared. Safe for the same
+   * reason eviction is: a commit that reuses one of these blobs checks it on
+   * disk under the lock and stores it again.
+   */
+  private async dropOrphanBlobs(row: JournalEntry): Promise<void> {
+    const used = new Set<string>();
+    for (const e of this.entries) {
+      for (const f of e.files) if (f.preHash !== null) used.add(f.preHash);
+    }
+    for (const f of row.files) {
+      const hash = f.preHash;
+      if (hash === null || used.has(hash) || !this.blobSizes.has(hash)) continue;
+      try {
+        await rm(join(this.blobDir, hash), { force: true });
+      } catch (err) {
+        // The row is already void. A blob left behind only takes space.
+        this.log?.debug('journal: could not remove an unused pre-image', { error: String(err) });
+        continue;
+      }
+      this.totalBytes -= this.blobSizes.get(hash) ?? 0;
+      this.blobSizes.delete(hash);
     }
   }
 

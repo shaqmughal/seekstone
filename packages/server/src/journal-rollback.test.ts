@@ -1,7 +1,8 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { contentHash } from './content-hash.js';
 import type { ServerContext } from './context.js';
 import { HISTORY_DIR, Journal, journalWrite } from './journal.js';
 import { PERMISSIVE_POLICY } from './policy.js';
@@ -446,6 +447,23 @@ describe('Journal.voidEntry: the row of a write that lost its re-check (SHA-670)
     expect(tools(other)).toEqual(['1a']);
     await write(other, 'c');
     expect(tools(other)).toEqual(['3c', '1a']);
+  });
+
+  it('frees a pre-image only the voided row used, and keeps one another row shares', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    await journalWrite({ journal: j }, 'a', 'a.md', 'shared', 'x');
+    await journalWrite({ journal: j }, 'b', 'b.md', 'shared', 'y');
+    await journalWrite({ journal: j }, 'c', 'c.md', 'only c', 'z');
+    const blobs = async () => (await readdir(join(vault, HISTORY_DIR, 'blobs'))).sort();
+    expect(await blobs()).toEqual([contentHash('only c'), contentHash('shared')].sort());
+    await j.voidEntry(3); // the last row, replaced in place
+    await j.voidEntry(2); // a row that is not last: a rewrite; seq 1 still uses its blob
+    expect(await blobs()).toEqual([contentHash('shared')]);
+    for (const journal of [j, await Journal.open(vault, BIG)]) {
+      expect(journal.storedBytes).toBe('shared'.length);
+      expect(await journal.preimage(contentHash('shared'))).toBe('shared');
+    }
+    expect(warnings).toEqual([]);
   });
 
   it.each([

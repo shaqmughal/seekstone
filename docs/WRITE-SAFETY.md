@@ -149,16 +149,20 @@ the index walk never treats the `.seekstone-tmp` extension as a note.
 before the rename, and compares it with the text it read at the start
 (SHA-670). If an outside save (Obsidian, a sync client) changed or deleted the
 note in between, the temp file is removed, nothing is written, and the call
-fails (§7). The other write tools don't re-check yet. The re-check is a read
-and a compare, not a lock, so a save that lands between that read and the
-rename is still overwritten.
+fails (§7). On Windows, a rename that finds the note locked by another
+program is retried for up to about 1.3 s, and the re-check runs again before
+each retry, since the program holding the note may be saving it. The other
+write tools don't re-check yet. The re-check is a read and a compare, not a
+lock, so a save that lands between that read and the rename is still
+overwritten.
 
 - Proven by: [`atomic-write.test.ts`](../packages/server/src/atomic-write.test.ts)
   (the open, write, sync, close, rename order; a failed sync keeps the old
   note; one exclusive temp file per call; the folder fsync after the rename on
   Linux only, and a failed folder fsync still
   succeeding; a changed, deleted or unexpected destination is never renamed
-  over) and every write-tool test asserting exact post-write bytes.
+  over, including when the change lands during a Windows rename retry) and
+  every write-tool test asserting exact post-write bytes.
 
 ### 5. Creates never clobber
 
@@ -383,7 +387,8 @@ finds the note changed has already committed its row, so it replaces that
 row with the same void row before it returns the conflict: the last line in
 place, any other row by rewriting the manifest atomically as compaction
 does. That write then lists, undoes and keeps its `seq` like a failed
-append. If the void row can't be written, the server logs a warning and the
+append. Pre-images that only the voided row used are removed with it, so they
+don't count against `SEEKSTONE_HISTORY_MAX_SIZE`. If the void row can't be written, the server logs a warning and the
 row stays. It then looks like a crash between the journal commit and the
 write, described above: `undo_write` reports a conflict for it rather than
 restoring. Retention has two caps, and they evict differently. Over
@@ -465,7 +470,8 @@ agent itself can drive.
   (a failed append leaves only a void row that keeps its `seq`, another
   process that read the row rereads the manifest before it writes, a failed
   compaction doesn't fail the write, the row of a write that lost the re-check
-  is voided whether or not it is last, and a failed void leaves the row),
+  is voided whether or not it is last and frees the pre-images only it used,
+  and a failed void leaves the row),
   [`append_note.test.ts`](../packages/server/src/tools/append_note.test.ts)
   (an outside edit before the rename survives and its write is void),
   [`boot-session.test.ts`](../packages/server/src/boot-session.test.ts) (two
