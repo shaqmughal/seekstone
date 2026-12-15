@@ -79,7 +79,8 @@ export async function atomicWrite(
     // finish while we wait.
     const check = expect === undefined ? undefined : () => recheck(absPath, expect);
     check?.();
-    await renameWithRetry(tmpPath, absPath, { ...renameRetry, renameFn, beforeRetry: check });
+    const beforeRetry = check && (() => recheckUnlessLocked(check));
+    await renameWithRetry(tmpPath, absPath, { ...renameRetry, renameFn, beforeRetry });
   } catch (err) {
     // Don't leave the temp file in the vault when the write finally fails.
     await rm(tmpPath, { force: true }).catch(() => {});
@@ -107,6 +108,21 @@ function recheck(absPath: string, expect: string | null): void {
       : actual.length === expect.length && actual === expect;
   if (same) return;
   throw new WriteConflictError(absPath, actual === null ? null : contentHash(actual));
+}
+
+/**
+ * The re-check before a Windows rename retry. A read that fails with a lock
+ * code means the note is still held open, the same reason the rename failed:
+ * keep waiting instead of failing the write. A conflict, or any other error,
+ * still stops the retry.
+ */
+function recheckUnlessLocked(check: () => void): void {
+  try {
+    check();
+  } catch (err) {
+    if (err instanceof WriteConflictError) throw err;
+    if (!TRANSIENT_WINDOWS_CODES.has((err as NodeJS.ErrnoException).code ?? '')) throw err;
+  }
 }
 
 /** Longest file name, in bytes, that ext4, APFS and NTFS all accept. */

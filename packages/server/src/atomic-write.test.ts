@@ -1,4 +1,14 @@
-import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 import { classify, walkVault } from '@seekstone/core/walk';
@@ -354,6 +364,24 @@ describe('atomicWrite expect: re-check before the rename (SHA-670)', () => {
     expect(err).toMatchObject({ path: p, actualHash: contentHash('saved outside') });
     expect(state.calls).toBe(1);
     expect(await readFile(p, 'utf8')).toBe('saved outside');
+    expect(await readdir(sub)).toEqual(['note.md']);
+  });
+
+  it('keeps retrying when the re-check itself finds the note locked', async () => {
+    const sub = await mkdtemp(join(dir, 'retry-read-locked-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    const { state, renameFn } = lockedOnce();
+    // The program holding the note also blocks reads while the rename waits.
+    const sleep = () => chmod(p, 0o000);
+    await atomicWrite(p, 'new', {
+      expect: 'old',
+      renameFn,
+      renameRetry: { platform: 'win32', sleep },
+    });
+    expect(state.calls).toBe(2);
+    await chmod(p, 0o644);
+    expect(await readFile(p, 'utf8')).toBe('new');
     expect(await readdir(sub)).toEqual(['note.md']);
   });
 
