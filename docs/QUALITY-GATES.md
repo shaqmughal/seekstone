@@ -177,7 +177,7 @@ CodeRabbit's open-source plan reviews about one commit an hour. A commit pushed 
 
 - **Limits.** One request per rate-limited check run, and at most 3 per head commit. Past that the PR waits for a maintainer, and the reason says the cap was reached. Only markers posted by the PR's author count, so a forged marker can only hold a request back.
 - **Order.** `factory-blocked` and a running review round still mean nothing happens, and a failing required check on a draft still starts a fix run first. Factory PRs that are already ready for review get the request too.
-- **The hourly sweep.** No CI event follows a rate-limited check, so `followup.mjs --sweep` checks every open same-repo `factory/` PR and outputs only the one whose rate-limited check is oldest, or `action=none`. It never outputs a fix, a review round, ready or block. The schedule (`17 * * * *`) and the comment step in `factory-followup.yml` are added by hand in a separate ticket; until then `rerequest` does nothing.
+- **The hourly sweep.** No CI event follows a rate-limited check, so `followup.mjs --sweep` checks every open same-repo `factory/` PR and outputs only the one whose rate-limited check is oldest, or `action=none`. It never outputs a fix, a review round, ready or block. `factory-followup.yml` runs it hourly at :17 (SHA-708). The comment step posts only when `FACTORY_PR_TOKEN` belongs to the PR's author, since only that account's markers count toward the cap; otherwise it logs a warning and skips.
 
 ### The local CodeRabbit review
 
