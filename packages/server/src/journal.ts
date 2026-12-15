@@ -961,8 +961,9 @@ export class Journal {
   /**
    * Replace row `seq` with a void row (same seq and ts), for a write that
    * never landed: the re-check before the rename found the note changed
-   * (SHA-670). The last line is replaced in place; any other row by
-   * rewriting the manifest atomically, as compaction does. Never throws: if
+   * (SHA-670). The manifest is rewritten atomically, as compaction does, even
+   * for the last row: cutting that row first would free its seq if the
+   * process stopped before the void row was written. Never throws: if
    * voiding fails it logs a warning and the row stays, which reads like a
    * crash between the journal commit and the write (WRITE-SAFETY §9).
    */
@@ -976,16 +977,17 @@ export class Journal {
           const i = this.entries.findIndex((e) => e.seq === seq);
           const row = this.entries[i];
           if (row === undefined || isVoid(row)) return;
-          const entry = voidRow(seq, row.ts);
-          const last = `${JSON.stringify(row)}\n` === this.lastLine.toString('utf8');
-          if (last && i === this.entries.length - 1) {
-            this.replaceLastLine(entry);
-            this.entries[i] = entry;
-          } else {
-            const next = this.entries.slice();
-            next[i] = entry;
-            this.rewriteManifest(next);
-            this.entries = next;
+          const next = this.entries.slice();
+          next[i] = voidRow(seq, row.ts);
+          this.rewriteManifest(next);
+          this.entries = next;
+          // Eviction reaches a pre-image only through a row: remove one no row uses now.
+          const used = new Set(next.flatMap((e) => e.files.map((f) => f.preHash)));
+          for (const { preHash: hash } of row.files) {
+            if (hash === null || used.has(hash) || !this.blobSizes.has(hash)) continue;
+            await rm(join(this.blobDir, hash), { force: true });
+            this.totalBytes -= this.blobSizes.get(hash) ?? 0;
+            this.blobSizes.delete(hash);
           }
         }),
       );
@@ -996,34 +998,6 @@ export class Journal {
         error: String(err),
       });
     }
-  }
-
-  /**
-   * Called with the lock held. Cut the last line (and any torn tail) and
-   * write `entry` there, fsynced. If that fails the old line is written back,
-   * since a cut alone would free its seq.
-   */
-  private replaceLastLine(entry: JournalEntry): void {
-    const start = this.manifestOffset - this.lastLine.length;
-    const line = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
-    const fd = openSync(this.manifestPath, 'r+');
-    try {
-      ftruncateSync(fd, start);
-      try {
-        writeAll(fd, line, { written: 0 }, start);
-      } catch (err) {
-        ftruncateSync(fd, start);
-        writeAll(fd, this.lastLine, { written: 0 }, start);
-        fsyncSync(fd);
-        throw err;
-      }
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    this.manifestOffset = start + line.length;
-    this.tailBytes = 0;
-    this.lastLine = line;
   }
 }
 

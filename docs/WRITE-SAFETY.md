@@ -380,13 +380,13 @@ another server that listed the failed row could have its `undo_write` for
 that `seq` find the new write. If even the cut fails, the row may stay, and
 the server logs a warning. A write whose re-check before the rename (§4)
 finds the note changed has already committed its row, so it replaces that
-row with the same void row before it returns the conflict: the last line in
-place, any other row by rewriting the manifest atomically as compaction
-does. That write then lists, undoes and keeps its `seq` like a failed
-append. If the void row can't be written, the server logs a warning and the
-row stays. It then looks like a crash between the journal commit and the
-write, described above: `undo_write` reports a conflict for it rather than
-restoring. Retention has two caps, and they evict differently. Over
+row with the same void row before it returns the conflict, by rewriting the
+manifest atomically as compaction does, so a crash leaves the row or the void
+row. A pre-image no other row uses is deleted. That write then lists, undoes
+and keeps its `seq` like a failed append. If the void row can't be written,
+the server logs a warning and the row stays. It then looks like a crash
+between the journal commit and the write, described above: `undo_write`
+reports a conflict for it rather than restoring. Retention has two caps, and they evict differently. Over
 `SEEKSTONE_HISTORY_MAX_SIZE` (default 50 MB of stored pre-images), the oldest
 entries' pre-images are deleted but their rows stay, listed with
 `undoable: false`; the entry just committed is never evicted this way. The
@@ -465,7 +465,8 @@ agent itself can drive.
   (a failed append leaves only a void row that keeps its `seq`, another
   process that read the row rereads the manifest before it writes, a failed
   compaction doesn't fail the write, the row of a write that lost the re-check
-  is voided whether or not it is last, and a failed void leaves the row),
+  is voided by an atomic rewrite that a kill can't use to free its `seq` and
+  that deletes a pre-image no row uses, and a failed void leaves the row),
   [`append_note.test.ts`](../packages/server/src/tools/append_note.test.ts)
   (an outside edit before the rename survives and its write is void),
   [`boot-session.test.ts`](../packages/server/src/boot-session.test.ts) (two
