@@ -371,16 +371,21 @@ describe('atomicWrite expect: re-check before the rename (SHA-670)', () => {
     const sub = await mkdtemp(join(dir, 'retry-read-locked-'));
     const p = join(sub, 'note.md');
     await writeFile(p, 'old', 'utf8');
-    const { state, renameFn } = lockedOnce();
-    // The program holding the note also blocks reads while the rename waits.
+    const { state, renameFn: locked } = lockedOnce();
+    // The program holding the note also blocks reads while the rename waits
+    // (chmod 000; on Windows that only sets read-only, so the read succeeds),
+    // then lets go before the retry.
     const sleep = () => chmod(p, 0o000);
+    const renameFn = async (from: string, to: string) => {
+      if (state.calls > 0) await chmod(p, 0o644);
+      await locked(from, to);
+    };
     await atomicWrite(p, 'new', {
       expect: 'old',
       renameFn,
       renameRetry: { platform: 'win32', sleep },
     });
     expect(state.calls).toBe(2);
-    await chmod(p, 0o644);
     expect(await readFile(p, 'utf8')).toBe('new');
     expect(await readdir(sub)).toEqual(['note.md']);
   });
