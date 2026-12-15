@@ -88,10 +88,20 @@ jobs:
           client-id: ${{ vars.FACTORY_APP_CLIENT_ID }}
           private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
 
+      # The sweep picks only PRs this account opened, since only its
+      # re-request markers count. The token stays out of the decide step.
+      - name: Find the re-request account
+        id: poster
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PR_TOKEN }}
+        run: echo "login=$(gh api user --jq .login)" >> "$GITHUB_OUTPUT"
+
       - name: Decide
         id: decide
         env:
           FACTORY_BOT_LOGIN: ${{ vars.FACTORY_APP_SLUG }}[bot]
+          REREQUEST_LOGIN: ${{ steps.poster.outputs.login }}
           BRANCH: ${{ github.event_name == 'schedule' && '--sweep' || inputs.branch || github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch }}
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/factory/followup.mjs "$BRANCH"
@@ -99,7 +109,8 @@ jobs:
       # Ask CodeRabbit again from the maintainer account (FACTORY_PR_TOKEN),
       # which opened the PR. The marker records the check run asked about;
       # followup.mjs counts only markers by the PR's author, so a token for
-      # another account would never use up MAX_REREQUESTS: skip instead.
+      # another account would never use up MAX_REREQUESTS: skip instead. The
+      # sweep already leaves those PRs out; this guards event-driven runs.
       - name: Re-request the CodeRabbit review
         if: steps.decide.outputs.action == 'rerequest'
         env:
