@@ -326,6 +326,51 @@ describe('atomicWrite expect: re-check before the rename (SHA-670)', () => {
     expect(await readdir(sub)).toEqual(actual === null ? [] : ['note.md']);
     if (actual !== null) expect(contentHash(await readFile(p, 'utf8'))).toBe(actual);
   });
+
+  /** A rename that fails once with EPERM (a Windows lock), then renames for real. */
+  function lockedOnce() {
+    const state = { calls: 0 };
+    const renameFn = async (from: string, to: string) => {
+      state.calls++;
+      if (state.calls === 1) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+      await rename(from, to);
+    };
+    return { state, renameFn };
+  }
+
+  it('re-checks before a Windows rename retry, so a save made during the lock is kept', async () => {
+    const sub = await mkdtemp(join(dir, 'retry-conflict-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    const { state, renameFn } = lockedOnce();
+    // The outside save finishes while the rename waits out the lock.
+    const sleep = () => writeFile(p, 'saved outside', 'utf8');
+    const err = await atomicWrite(p, 'new', {
+      expect: 'old',
+      renameFn,
+      renameRetry: { platform: 'win32', sleep },
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(WriteConflictError);
+    expect(err).toMatchObject({ path: p, actualHash: contentHash('saved outside') });
+    expect(state.calls).toBe(1);
+    expect(await readFile(p, 'utf8')).toBe('saved outside');
+    expect(await readdir(sub)).toEqual(['note.md']);
+  });
+
+  it('still retries and renames on Windows when nothing changed during the lock', async () => {
+    const sub = await mkdtemp(join(dir, 'retry-clean-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    const { state, renameFn } = lockedOnce();
+    await atomicWrite(p, 'new', {
+      expect: 'old',
+      renameFn,
+      renameRetry: { platform: 'win32', sleep: async () => {} },
+    });
+    expect(state.calls).toBe(2);
+    expect(await readFile(p, 'utf8')).toBe('new');
+    expect(await readdir(sub)).toEqual(['note.md']);
+  });
 });
 
 describe('renameWithRetry (SHA-531)', () => {
@@ -386,6 +431,32 @@ describe('renameWithRetry (SHA-531)', () => {
     await expect(renameWithRetry('a', 'b', { platform: 'win32', renameFn, sleep })).rejects.toThrow(
       'ENOENT',
     );
+    expect(calls).toHaveLength(1);
+  });
+
+  it('runs beforeRetry before each retry, never before the first try', async () => {
+    slept.length = 0;
+    const order: string[] = [];
+    const renameFn = async () => {
+      order.push('rename');
+      if (order.filter((o) => o === 'rename').length <= 2) throw locked('EBUSY');
+    };
+    const beforeRetry = () => {
+      order.push('check');
+    };
+    await renameWithRetry('a', 'b', { platform: 'win32', renameFn, sleep, beforeRetry });
+    expect(order).toEqual(['rename', 'check', 'rename', 'check', 'rename']);
+  });
+
+  it('stops retrying when beforeRetry throws, and throws its error', async () => {
+    slept.length = 0;
+    const { calls, renameFn } = flaky(Number.POSITIVE_INFINITY);
+    const beforeRetry = () => {
+      throw new Error('changed');
+    };
+    await expect(
+      renameWithRetry('a', 'b', { platform: 'win32', renameFn, sleep, beforeRetry }),
+    ).rejects.toThrow('changed');
     expect(calls).toHaveLength(1);
   });
 
