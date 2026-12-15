@@ -25,8 +25,10 @@
 //   node scripts/factory/followup.mjs --sweep
 //
 // --sweep checks every open same-repo factory PR and outputs only the one
-// `rerequest` whose rate-limited check is oldest, or action=none. No CI
-// event wakes a PR that CodeRabbit skipped, so the workflow runs it hourly.
+// `rerequest` whose rate-limited check is oldest, with its branch, or
+// action=none. No CI event wakes a PR that CodeRabbit skipped, so the
+// workflow runs it hourly. The sweep doesn't post: the workflow starts a
+// run on the branch, which decides again in the branch's concurrency group.
 //
 // Env: GITHUB_TOKEN, GITHUB_REPOSITORY, GITHUB_OUTPUT. The workflow carries
 // out the action this script writes as outputs.
@@ -220,7 +222,7 @@ async function main() {
   if (branch === '--sweep') {
     const poster = process.env.REREQUEST_LOGIN;
     const got = await sweep(repo, { ...env, poster, required: await requiredChecks(repo) });
-    return out(got ? outputs(got, got.ticket) : { action: 'none' });
+    return out(got ? { ...outputs(got, got.ticket), branch: got.branch } : { action: 'none' });
   }
   if (!ticket) return out({ action: 'none' });
 
@@ -281,7 +283,9 @@ export async function sweep(repo, { required, bot, now, poster, deps = {} }) {
     const got = await decidePr(repo, p, { required, bot, now, deps });
     if (got.d.action !== 'rerequest') continue;
     const at = Date.parse(got.limited.completedAt);
-    if (!best || at < best.at) best = { ...got, at, ticket: ticketFromBranch(p.head.ref) };
+    if (!best || at < best.at) {
+      best = { ...got, at, branch: p.head.ref, ticket: ticketFromBranch(p.head.ref) };
+    }
   }
   return best;
 }

@@ -62,7 +62,7 @@ jobs:
       pull-requests: write # mark ready, label
       issues: write # PR comments
       checks: read
-      actions: write # start factory.yml
+      actions: write # start factory.yml, and a branch run from the sweep
     steps:
       - name: Harden runner (audit network egress, SHA-517)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -106,13 +106,27 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/factory/followup.mjs "$BRANCH"
 
+      # The sweep runs in its own concurrency group, so posting from it could
+      # race an event-driven run on the same branch and ask twice. It starts
+      # a run on the branch instead, which decides again in that branch's
+      # group and posts from the step below.
+      - name: Hand the swept PR to its branch run
+        if: github.event_name == 'schedule' && steps.decide.outputs.action == 'rerequest'
+        env:
+          BRANCH: ${{ steps.decide.outputs.branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$BRANCH" =~ ^factory/[A-Za-z0-9._/-]+$ ]] || {
+            echo "::error::unexpected branch from the sweep: $BRANCH"; exit 1; }
+          gh workflow run factory-followup.yml --repo "$GITHUB_REPOSITORY" --ref main -f branch="$BRANCH"
+
       # Ask CodeRabbit again from the maintainer account (FACTORY_PR_TOKEN),
       # which opened the PR. The marker records the check run asked about;
       # followup.mjs counts only markers by the PR's author, so a token for
       # another account would never use up MAX_REREQUESTS: skip instead. The
-      # sweep already leaves those PRs out; this guards event-driven runs.
+      # sweep already leaves those PRs out; this guards the branch runs.
       - name: Re-request the CodeRabbit review
-        if: steps.decide.outputs.action == 'rerequest'
+        if: github.event_name != 'schedule' && steps.decide.outputs.action == 'rerequest'
         env:
           PR: ${{ steps.decide.outputs.pr }}
           SHA: ${{ steps.decide.outputs.sha }}

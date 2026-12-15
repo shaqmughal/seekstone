@@ -417,6 +417,7 @@ describe('decide: rate-limited reviews', () => {
     it('outputs only the PR whose rate-limited check completed first', async () => {
       const got = await sweep(REPO, opts(prs));
       expect(got).toMatchObject({ pr: { number: 2 }, d: { action: 'rerequest', checkRun: 12 } });
+      expect(got?.branch).toBe('factory/SHA-2-x');
       expect(outputs(got, got.ticket)).toMatchObject({ pr: 2, ticket: 'SHA-2', check_run: 12 });
       expect((await sweep(REPO, opts([prs[0], prs[2]])))?.pr.number).toBe(1);
     });
