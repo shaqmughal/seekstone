@@ -13,6 +13,9 @@ name: Factory follow-up
 #           (Linear moves the ticket to In Review). Findings still open
 #           after the review round add the factory-review-open label.
 #   block   out of fix attempts: label, comment, move the ticket to Blocked
+#   rerequest  CodeRabbit's check on the head was rate limited an hour or
+#           more ago: comment `@coderabbitai review` (SHA-698). An hourly
+#           sweep (`followup.mjs --sweep`) finds these, since no event does.
 #   none    nothing to do; a PR labeled factory-blocked keeps its ticket in
 #           Blocked even if PR activity moved it
 
@@ -22,6 +25,10 @@ on:
     types: [completed]
   check_run:
     types: [completed]
+  # No CI event follows a review CodeRabbit skipped for its rate limit, so
+  # an hourly sweep asks again once the limit has reset (SHA-698, SHA-708).
+  schedule:
+    - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       branch:
@@ -33,8 +40,10 @@ permissions: {}
 
 jobs:
   followup:
-    # Only this repo's own factory branches.
+    # Only this repo's own factory branches. The scheduled sweep picks them
+    # itself (followup.mjs --sweep).
     if: >-
+      github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && startsWith(inputs.branch, 'factory/')) ||
       (github.event_name == 'workflow_run' &&
         startsWith(github.event.workflow_run.head_branch, 'factory/') &&
@@ -46,14 +55,14 @@ jobs:
     environment: factory
     timeout-minutes: 5
     concurrency:
-      group: factory-followup-${{ inputs.branch || github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch }}
+      group: factory-followup-${{ inputs.branch || github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch || 'sweep' }}
       cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: write # mark ready, label
       issues: write # PR comments
       checks: read
-      actions: write # start factory.yml
+      actions: write # start factory.yml, and a branch run from the sweep
     steps:
       - name: Harden runner (audit network egress, SHA-517)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -79,13 +88,61 @@ jobs:
           client-id: ${{ vars.FACTORY_APP_CLIENT_ID }}
           private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
 
+      # The sweep picks only PRs this account opened, since only its
+      # re-request markers count. The token stays out of the decide step.
+      - name: Find the re-request account
+        id: poster
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PR_TOKEN }}
+        run: echo "login=$(gh api user --jq .login)" >> "$GITHUB_OUTPUT"
+
       - name: Decide
         id: decide
         env:
           FACTORY_BOT_LOGIN: ${{ vars.FACTORY_APP_SLUG }}[bot]
-          BRANCH: ${{ inputs.branch || github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch }}
+          REREQUEST_LOGIN: ${{ steps.poster.outputs.login }}
+          BRANCH: ${{ github.event_name == 'schedule' && '--sweep' || inputs.branch || github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch }}
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/factory/followup.mjs "$BRANCH"
+
+      # The sweep runs in its own concurrency group, so posting from it could
+      # race an event-driven run on the same branch and ask twice. It starts
+      # a run on the branch instead, which decides again in that branch's
+      # group and posts from the step below.
+      - name: Hand the swept PR to its branch run
+        if: github.event_name == 'schedule' && steps.decide.outputs.action == 'rerequest'
+        env:
+          BRANCH: ${{ steps.decide.outputs.branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$BRANCH" =~ ^factory/[A-Za-z0-9._/-]+$ ]] || {
+            echo "::error::unexpected branch from the sweep: $BRANCH"; exit 1; }
+          gh workflow run factory-followup.yml --repo "$GITHUB_REPOSITORY" --ref main -f branch="$BRANCH"
+
+      # Ask CodeRabbit again from the maintainer account (FACTORY_PR_TOKEN),
+      # which opened the PR. The marker records the check run asked about;
+      # followup.mjs counts only markers by the PR's author, so a token for
+      # another account would never use up MAX_REREQUESTS: skip instead. The
+      # sweep already leaves those PRs out; this guards the branch runs.
+      - name: Re-request the CodeRabbit review
+        if: github.event_name != 'schedule' && steps.decide.outputs.action == 'rerequest'
+        env:
+          PR: ${{ steps.decide.outputs.pr }}
+          SHA: ${{ steps.decide.outputs.sha }}
+          CHECK_RUN: ${{ steps.decide.outputs.check_run }}
+          AUTHOR: ${{ steps.decide.outputs.author }}
+          GH_TOKEN: ${{ secrets.FACTORY_PR_TOKEN }}
+        run: |
+          [[ "$PR" =~ ^[0-9]+$ && "$SHA" =~ ^[0-9a-f]{40}$ && "$CHECK_RUN" =~ ^[0-9]+$ ]] || {
+            echo "::error::unexpected decide outputs: pr=$PR sha=$SHA check_run=$CHECK_RUN"; exit 1; }
+          me=$(gh api user --jq .login)
+          if [ "$me" != "$AUTHOR" ]; then
+            echo "::warning::FACTORY_PR_TOKEN is $me but PR #$PR was opened by $AUTHOR; not re-requesting"
+            exit 0
+          fi
+          printf '@coderabbitai review\n\n<!-- factory-rerequest sha=%s run=%s -->\n' "$SHA" "$CHECK_RUN" > "$RUNNER_TEMP/rerequest.md"
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/rerequest.md"
 
       # Findings still open after the review round are for the maintainer:
       # the PR goes ready with a label and a comment, and no second round.

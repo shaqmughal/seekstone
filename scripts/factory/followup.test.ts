@@ -397,10 +397,11 @@ describe('decide: rate-limited reviews', () => {
       },
     }));
     const changes = { author: { login: 'coderabbitai' }, state: 'CHANGES_REQUESTED' };
-    const opts = (list: typeof prs, comments: object[] = [], bot = BOT) => ({
+    const opts = (list: typeof prs, comments: object[] = [], bot = BOT, poster = AUTHOR) => ({
       required: REQUIRED,
       bot,
       now: NOW,
+      poster,
       deps: {
         get: async (path: string) => ({
           check_runs: runs[Number(path.split('/commits/')[1][0]) - 1],
@@ -416,6 +417,7 @@ describe('decide: rate-limited reviews', () => {
     it('outputs only the PR whose rate-limited check completed first', async () => {
       const got = await sweep(REPO, opts(prs));
       expect(got).toMatchObject({ pr: { number: 2 }, d: { action: 'rerequest', checkRun: 12 } });
+      expect(got?.branch).toBe('factory/SHA-2-x');
       expect(outputs(got, got.ticket)).toMatchObject({ pr: 2, ticket: 'SHA-2', check_run: 12 });
       expect((await sweep(REPO, opts([prs[0], prs[2]])))?.pr.number).toBe(1);
     });
@@ -433,6 +435,17 @@ describe('decide: rate-limited reviews', () => {
       const outOfFixes = opts([prs[3]], [mine(markerFor('1111111', MAX_FIXES))]);
       expect((await decidePr(REPO, prs[3], outOfFixes)).d.action).toBe('block');
       expect(await sweep(REPO, outOfFixes)).toBeNull();
+    });
+
+    it("skips a PR the re-request account didn't open, and picks the next one", async () => {
+      const other = { ...prs[1], user: { login: 'someone-else' } };
+      const got = await sweep(REPO, opts([prs[0], other, prs[2]]));
+      expect(got?.pr.number).toBe(1);
+      expect(await sweep(REPO, opts([other]))).toBeNull();
+    });
+
+    it('needs the re-request account', async () => {
+      await expect(sweep(REPO, opts(prs, [], BOT, ''))).rejects.toThrow('REREQUEST_LOGIN');
     });
 
     it('needs the factory app login', async () => {
