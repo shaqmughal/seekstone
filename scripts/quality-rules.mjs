@@ -28,13 +28,18 @@ export const isTestFile = (path) => TEST_FILE.test(path);
  * PR version when it reverts the source, so a new test's helpers stay
  * available and the test fails only if the fix is missing. A plain
  * `fixtures/` directory counts only for its data files (md, json, txt, yaml),
- * since code there (a fixture generator) is source.
+ * since anything else there (a fixture generator) is source.
  */
 const TEST_SUPPORT =
   /(?:^|\/)(?:__fixtures__|__mocks__|testdata|test-utils?)\/|(?:^|\/)fixtures\/(?:[^/]+\/)*[^/]+\.(?:md|json|txt|ya?ml)$|(?:^|\/)(?:stub|mock|fake)s?[-.][^/]*$|[-_.](?:stub|mock|fake|fixture)s?\.[cm]?[jt]sx?$|(?:^|\/)test-?utils?\.[cm]?[jt]sx?$/i;
-/** Code under a plain `fixtures/` directory: source, whatever its name says. */
-const FIXTURE_CODE = /(?:^|\/)fixtures\/(?:[^/]+\/)*[^/]+\.[cm]?[jt]sx?$/i;
-export const isTestSupport = (path) => !FIXTURE_CODE.test(path) && TEST_SUPPORT.test(path);
+/**
+ * Anything under a plain `fixtures/` directory except a data file is source,
+ * whatever its name says: scripts in any language, files with no extension.
+ */
+const FIXTURE_DIR = /(?:^|\/)fixtures\//i;
+const FIXTURE_DATA = /\.(?:md|json|txt|ya?ml)$/i;
+const isFixtureSource = (path) => FIXTURE_DIR.test(path) && !FIXTURE_DATA.test(path);
+export const isTestSupport = (path) => !isFixtureSource(path) && TEST_SUPPORT.test(path);
 
 /**
  * The PR's source files for failing-test-first: changed ones to restore from
