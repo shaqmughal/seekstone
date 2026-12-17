@@ -35,10 +35,16 @@ export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): U
   // Union-find: the paths of one entry form one group, so a move's old path,
   // new path and relinked notes stay together.
   const parent = new Map<string, string>();
+  // Path halving: without it, a note relinked by many moves gets a parent
+  // chain one link longer per move, and planning goes quadratic.
   const find = (p: string): string => {
-    let root = p;
-    while (parent.get(root) !== root) root = parent.get(root) as string;
-    return root;
+    let x = p;
+    for (let up = parent.get(x) as string; up !== x; up = parent.get(x) as string) {
+      const grand = parent.get(up) as string;
+      parent.set(x, grand);
+      x = grand;
+    }
+    return x;
   };
   for (const e of entries) {
     for (const f of e.files) {

@@ -183,6 +183,20 @@ describe('planSessionUndo', () => {
   });
 });
 
+describe('planSessionUndo on a long session', () => {
+  it('stays linear when every move relinks the same note', () => {
+    // Without path halving this took 16 s; it takes about 25 ms.
+    const moves = Array.from({ length: 20_000 }, (_, i) =>
+      move(i + 1, `S${i}`, `T${i}`, ['L', `l${i}`, `l${i + 1}`]),
+    );
+    const start = performance.now();
+    const p = plan(log(...moves), { L: 'edited' });
+    expect(performance.now() - start).toBeLessThan(2000);
+    expect(p.skipped).toHaveLength(1);
+    expect(p.skipped[0]?.paths).toHaveLength(40_001);
+  });
+});
+
 describe('planSessionUndo with a compacted journal', () => {
   it("restores nothing after the entry cap drops the session's first row", async () => {
     const vault = await mkdtemp(join(tmpdir(), 'undo-plan-'));
