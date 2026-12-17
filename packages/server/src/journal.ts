@@ -35,7 +35,7 @@ import { writeAll } from './write-all.js';
  * states dedupe for free) and appends one JSONL line to
  * `<vault>/.seekstone/history/manifest.jsonl`:
  *
- *   { seq, ts, tool, files: [{ path, preHash, postHash }], undoOf?, session, client }
+ *   { seq, ts, tool, files: [{ path, preHash, postHash }], undoOf?, session, client, sessionStart? }
  *
  * `preHash: null` = the file did not exist before (a create); `postHash:
  * null` = it does not exist after (a delete or move-away). Only pre-images
@@ -86,6 +86,11 @@ export interface JournalEntry {
   session?: string;
   /** That process's MCP client name; null when it had none. Absent on older rows. */
   client?: string | null;
+  /**
+   * True on the first row a `Journal` commits. Compaction drops rows from the
+   * front, so a session whose rows don't include this one has lost its start.
+   */
+  sessionStart?: true;
 }
 
 /**
@@ -243,6 +248,8 @@ export class Journal {
   private readonly log?: Logger;
   private entries: JournalEntry[] = [];
   private nextSeq = 1;
+  /** Set once this instance has committed a row, which carries `sessionStart`. */
+  private started = false;
   /** Identity and length of the manifest as last read; a new inode means it was compacted. */
   /** The manifest's inode, exact (see `exactIno`). */
   private manifestIno: number | bigint = -1;
@@ -737,6 +744,7 @@ export class Journal {
     if (undoOf !== undefined) entry.undoOf = undoOf;
     entry.session = this.session;
     entry.client = this.client;
+    if (!this.started) entry.sessionStart = true;
     // A torn last line (a failed or crashed append) is cut off first, under
     // the lock: completing it with a newline could turn it into a valid row
     // that duplicates this entry's seq.
@@ -757,6 +765,7 @@ export class Journal {
     this.manifestOffset += line.length;
     this.lastLine = line;
     this.nextSeq++;
+    this.started = true;
     this.entries.push(entry);
     try {
       await this.evict();

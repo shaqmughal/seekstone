@@ -1,15 +1,20 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { JournalEntry } from '../journal.js';
+import { contentHash } from '../content-hash.js';
+import { Journal, type JournalEntry, journalWrite } from '../journal.js';
 import { type PlanIO, planSessionUndo } from './undo-plan.js';
 
 type F = [path: string, pre: string | null, post: string | null];
-/** Entries from [seq, ...files]; files as [path, preHash, postHash]. */
+/** Entries from [seq, ...files]; files as [path, preHash, postHash]. The first starts the session. */
 const log = (...es: [number, ...F[]][]): JournalEntry[] =>
-  es.map(([seq, ...fs]) => ({
+  es.map(([seq, ...fs], i) => ({
     seq,
     ts: '',
     tool: 't',
     files: fs.map(([path, preHash, postHash]) => ({ path, preHash, postHash })),
+    ...(i === 0 ? { sessionStart: true as const } : {}),
   }));
 
 /** Plan with disk as the session left it, overridden by `disk` and `io`. */
@@ -135,5 +140,74 @@ describe('planSessionUndo', () => {
   it('reports not_undoable before changed_since', () => {
     const p = plan(log([1, ['A', 'a0', 'a1']]), { A: 'e' }, { hasPreimage: () => false });
     expect(p).toEqual({ restore: [], skipped: [], notUndoable: [{ paths: ['A'], seqs: [1] }] });
+  });
+
+  it('joins groups through a path that is not the first file of a later entry', () => {
+    // Two moves that both relink L form one group, so editing B skips C, D and L too.
+    const es = log(move(1, 'A', 'B', ['L', 'l0', 'l1']), move(2, 'C', 'D', ['L', 'l1', 'l2']));
+    const p = plan(es, { B: 'edited' });
+    expect(p.restore).toEqual([]);
+    expect(p.skipped).toEqual([{ paths: ['A', 'B', 'L', 'C', 'D'], reason: 'changed_since' }]);
+  });
+
+  it('skips the whole group when only one of its paths has a broken chain', () => {
+    const p = plan(log([1, ['A', 'a0', 'a1'], ['B', 'b0', 'b1']], [3, ['A', 'aX', 'a2']]));
+    expect(p).toEqual({
+      restore: [],
+      skipped: [{ paths: ['A', 'B'], reason: 'chain_broken' }],
+      notUndoable: [],
+    });
+  });
+
+  it('skips a group when a path the session put back to its first state was edited since', () => {
+    const es = log([1, ['A', 'a0', 'a1'], ['B', 'b0', 'b1']], [2, ['A', 'a1', 'a0']]);
+    expect(plan(es, { A: 'e' }).skipped).toEqual([{ paths: ['A', 'B'], reason: 'changed_since' }]);
+  });
+
+  it('reports a group whose unchanged path lost its pre-image as not undoable', () => {
+    const es = log([1, ['A', 'a0', 'a1'], ['B', 'b0', 'b1']], [2, ['A', 'a1', 'a0']]);
+    const p = plan(es, {}, { hasPreimage: (h) => h !== 'a0' });
+    expect(p.notUndoable).toEqual([{ paths: ['A', 'B'], seqs: [1] }]);
+  });
+
+  it("reports every group as not undoable when the session's first row is gone", () => {
+    const [, ...rest] = log([1, ['A', 'a0', 'a1']], [2, ['A', 'a1', 'a2']], [3, ['B', 'b0', 'b1']]);
+    expect(plan(rest)).toEqual({
+      restore: [],
+      skipped: [],
+      notUndoable: [
+        { paths: ['A'], seqs: [] },
+        { paths: ['B'], seqs: [] },
+      ],
+    });
+  });
+});
+
+describe('planSessionUndo with a compacted journal', () => {
+  it("restores nothing after the entry cap drops the session's first row", async () => {
+    const vault = await mkdtemp(join(tmpdir(), 'undo-plan-'));
+    try {
+      const j = await Journal.open(
+        vault,
+        { maxBytes: 1e9, maxEntries: 2 },
+        { session: 'aaaaaaaa' },
+      );
+      await journalWrite({ journal: j }, 'create_note', 'N.md', null, 'n1');
+      await journalWrite({ journal: j }, 'edit', 'N.md', 'n1', 'n2');
+      expect(j.since(0).map((e) => e.sessionStart)).toEqual([true, undefined]);
+      await journalWrite({ journal: j }, 'edit', 'N.md', 'n2', 'n3');
+      const es = j.since(0);
+      expect(es.map((e) => e.seq)).toEqual([2, 3]);
+      const p = planSessionUndo(es, {
+        currentHash: () => contentHash('n3'),
+        hasPreimage: (h) => j.hasPreimage(h),
+        visible: () => true,
+        writable: () => true,
+      });
+      // Without the mark, N.md would be restored to n1, which the session wrote.
+      expect(p).toEqual({ restore: [], skipped: [], notUndoable: [{ paths: ['N.md'], seqs: [] }] });
+    } finally {
+      await rm(vault, { recursive: true, force: true });
+    }
   });
 });

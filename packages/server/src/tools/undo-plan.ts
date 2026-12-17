@@ -9,7 +9,11 @@ export interface UndoPlan {
   restore: { path: string; to: 'previous' | 'absent' }[];
   /** Only paths the read scope shows. */
   skipped: { paths: string[]; reason: 'changed_since' | 'chain_broken' | 'out_of_scope' }[];
-  /** Groups whose pre-session state was evicted, and the entries that held it. */
+  /**
+   * Groups whose pre-session state was evicted, and the entries that held it.
+   * When compaction dropped the session's first rows, every group is here
+   * with no seqs: those entries are gone.
+   */
   notUndoable: { paths: string[]; seqs: number[] }[];
 }
 
@@ -57,6 +61,9 @@ export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): U
     else group.push(p);
   }
 
+  // Without the session's first row, a path's earliest remaining pre-image may
+  // be one the session wrote, and paths only in the dropped rows are missing.
+  const truncated = entries.find((e) => e.files.length > 0)?.sessionStart !== true;
   const plan: UndoPlan = { restore: [], skipped: [], notUndoable: [] };
   for (const paths of groups.values()) {
     const at = (p: string) => state.get(p) as NonNullable<ReturnType<typeof state.get>>;
@@ -69,6 +76,8 @@ export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): U
       if (shown.length > 0) plan.skipped.push({ paths: shown, reason: 'out_of_scope' });
     } else if (paths.some((p) => at(p).broken)) {
       plan.skipped.push({ paths, reason: 'chain_broken' });
+    } else if (truncated) {
+      plan.notUndoable.push({ paths, seqs: [] });
     } else if (evicted.length > 0) {
       const seqs = [...new Set(evicted.map((p) => at(p).seq))].sort((a, b) => a - b);
       plan.notUndoable.push({ paths, seqs });
