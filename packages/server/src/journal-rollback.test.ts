@@ -405,3 +405,62 @@ describe('Journal: a failed compaction', () => {
     expect(tools(await Journal.open(vault, CAP))).toEqual(['4d', '3c']);
   });
 });
+
+describe('Journal.voidEntry: the row of a write that lost its re-check (SHA-670)', () => {
+  const lines = async () =>
+    (await readFile(join(vault, HISTORY_DIR, 'manifest.jsonl'), 'utf8')).split('\n');
+  const voidLine = (seq: number, ts = '') =>
+    JSON.stringify({ seq, ts, tool: 'void', files: [], undoOf: seq });
+
+  it('voids a row that is not last; the rows around it stay intact and undoable', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    for (const t of ['a', 'b', 'c']) await write(j, t);
+    const before = await lines();
+    await j.voidEntry(2);
+    expect(await lines()).toEqual([before[0], voidLine(2, j.get(2)?.ts), before[2], '']);
+    for (const journal of [j, await Journal.open(vault, BIG)]) {
+      expect(journal.list().writes.map((w) => [w.seq, w.undoable])).toEqual([
+        [3, true],
+        [1, true],
+      ]);
+      expect(journal.latestUndoable()?.seq).toBe(3);
+      expect(await journal.preimage(journal.get(1)?.files[0]?.preHash ?? '')).toBe('v1');
+    }
+    expect(warnings).toEqual([]);
+  });
+
+  it('replaces the last row in place; another process stops listing it, seq kept', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    const other = await Journal.open(vault, BIG);
+    await write(j, 'a');
+    await write(j, 'b');
+    await other.refresh();
+    const before = await lines();
+    seen.calls.length = 0;
+    await j.voidEntry(2);
+    await j.voidEntry(2); // already void, and an unknown seq: no change
+    await j.voidEntry(9);
+    expect(await lines()).toEqual([before[0], voidLine(2, j.get(2)?.ts), '']);
+    expect(seen.calls.filter((c) => c === 'open:r+')).toHaveLength(1);
+    await other.refresh();
+    expect(tools(other)).toEqual(['1a']);
+    await write(other, 'c');
+    expect(tools(other)).toEqual(['3c', '1a']);
+  });
+
+  it.each([
+    ['in place, and writes the row back', 1],
+    ['by a rewrite, and leaves the row', 2],
+  ])('logs a warning when voiding fails %s', async (_, rows) => {
+    const j = await Journal.open(vault, BIG, { log });
+    for (let n = 1; n <= rows; n++) await write(j, `w${n}`);
+    const before = await lines();
+    if (rows === 1) fail.voidWrite = 'error';
+    else fail.manifestRename = true;
+    await j.voidEntry(1);
+    expect([fail.voidWrite, fail.manifestRename]).toEqual(['', false]);
+    expect(await lines()).toEqual(before);
+    expect(warnings).toEqual(['journal: could not void the row of a write that was not made']);
+    expect(tools(j).at(-1)).toBe('1w1');
+  });
+});
