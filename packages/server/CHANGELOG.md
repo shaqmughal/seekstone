@@ -1,5 +1,11 @@
 # seekstone
 
+## 0.29.1
+
+### Patch Changes
+
+- 34b6774: `context_pack`, `rename_heading` and `resolve_note` are faster on large vaults: they reuse the link lookup maps until the index changes instead of rebuilding them for every link.
+
 ## 0.29.0
 
 ### Minor Changes
