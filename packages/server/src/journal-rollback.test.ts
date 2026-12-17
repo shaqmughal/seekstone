@@ -155,6 +155,21 @@ describe('Journal: a failed append', () => {
     expect(tools(await Journal.open(vault, BIG))).toEqual(['3c', '1a']);
   });
 
+  it('marks the first row that commits, not the one that was voided', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    fail.manifestFsync = true;
+    await expect(write(j, 'a')).rejects.toThrow(/EIO/);
+    await write(j, 'b');
+    const rows = (await readFile(join(vault, HISTORY_DIR, 'manifest.jsonl'), 'utf8'))
+      .split('\n')
+      .filter((l) => l !== '')
+      .map((l) => JSON.parse(l));
+    expect(rows.map((r) => [r.tool, r.sessionStart])).toEqual([
+      ['void', undefined],
+      ['b', true],
+    ]);
+  });
+
   it('leaves no row when the first append to a new manifest fails', async () => {
     const j = await Journal.open(vault, BIG, { log });
     fail.manifestFsync = true;

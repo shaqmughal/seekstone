@@ -89,6 +89,8 @@ export interface JournalEntry {
   /**
    * True on the first row a `Journal` commits. Compaction drops rows from the
    * front, so a session whose rows don't include this one has lost its start.
+   * That holds only with one `Journal` per session ID: a second instance in
+   * the same process marks its own first row, which can hide a dropped start.
    */
   sessionStart?: true;
 }
@@ -293,7 +295,10 @@ export class Journal {
     this.log = log;
   }
 
-  /** Open (or create) the journal under `vaultRoot`, loading the manifest into memory. */
+  /**
+   * Open (or create) the journal under `vaultRoot`, loading the manifest into memory.
+   * Open one per process: each instance marks its first row `sessionStart`.
+   */
   static async open(
     vaultRoot: string,
     config: JournalConfig,
