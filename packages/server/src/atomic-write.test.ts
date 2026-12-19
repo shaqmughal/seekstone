@@ -373,8 +373,9 @@ describe('atomicWrite expect: re-check before the rename (SHA-670)', () => {
     await writeFile(p, 'old', 'utf8');
     const { state, renameFn } = lockedOnce();
     // The program holding the note also blocks reads through the first wait
-    // (chmod 000; on Windows that only sets read-only, so the read succeeds),
-    // then lets go during the second.
+    // (chmod 000), then lets go during the second. On Windows chmod 000 only
+    // sets read-only: the read succeeds and the rename over it fails instead,
+    // so there is one more rename attempt.
     let waits = 0;
     const sleep = () => chmod(p, ++waits === 1 ? 0o000 : 0o644);
     await atomicWrite(p, 'new', {
@@ -382,7 +383,7 @@ describe('atomicWrite expect: re-check before the rename (SHA-670)', () => {
       renameFn,
       renameRetry: { platform: 'win32', sleep },
     });
-    expect(state.calls).toBe(2);
+    expect(state.calls).toBe(process.platform === 'win32' ? 3 : 2);
     expect(await readFile(p, 'utf8')).toBe('new');
     expect(await readdir(sub)).toEqual(['note.md']);
   });
@@ -428,7 +429,8 @@ describe('atomicWrite expect: re-check before the rename (SHA-670)', () => {
       renameFn,
       renameRetry: { platform: 'win32', sleep },
     });
-    expect(renames).toBe(1);
+    // On Windows chmod 000 is read-only, which blocks the rename, not the read.
+    expect(renames).toBe(process.platform === 'win32' ? 2 : 1);
     expect(await readFile(p, 'utf8')).toBe('new');
   });
 
