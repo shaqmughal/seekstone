@@ -371,15 +371,12 @@ describe('atomicWrite expect: re-check before the rename (SHA-670)', () => {
     const sub = await mkdtemp(join(dir, 'retry-read-locked-'));
     const p = join(sub, 'note.md');
     await writeFile(p, 'old', 'utf8');
-    const { state, renameFn: locked } = lockedOnce();
-    // The program holding the note also blocks reads while the rename waits
+    const { state, renameFn } = lockedOnce();
+    // The program holding the note also blocks reads through the first wait
     // (chmod 000; on Windows that only sets read-only, so the read succeeds),
-    // then lets go before the retry.
-    const sleep = () => chmod(p, 0o000);
-    const renameFn = async (from: string, to: string) => {
-      if (state.calls > 0) await chmod(p, 0o644);
-      await locked(from, to);
-    };
+    // then lets go during the second.
+    let waits = 0;
+    const sleep = () => chmod(p, ++waits === 1 ? 0o000 : 0o644);
     await atomicWrite(p, 'new', {
       expect: 'old',
       renameFn,
@@ -388,6 +385,51 @@ describe('atomicWrite expect: re-check before the rename (SHA-670)', () => {
     expect(state.calls).toBe(2);
     expect(await readFile(p, 'utf8')).toBe('new');
     expect(await readdir(sub)).toEqual(['note.md']);
+  });
+
+  it('never renames after a re-check that could not read the note', async () => {
+    const sub = await mkdtemp(join(dir, 'retry-unread-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    const { state, renameFn } = lockedOnce();
+    // The program holding the note saves it and keeps reads blocked through
+    // the next retry (chmod 000; on Windows the read succeeds and sees the
+    // save at once), then lets go.
+    let waits = 0;
+    const sleep = async () => {
+      waits++;
+      if (waits === 1) {
+        await writeFile(p, 'saved outside', 'utf8');
+        await chmod(p, 0o000);
+      } else await chmod(p, 0o644);
+    };
+    await expect(
+      atomicWrite(p, 'new', { expect: 'old', renameFn, renameRetry: { platform: 'win32', sleep } }),
+    ).rejects.toBeInstanceOf(WriteConflictError);
+    await chmod(p, 0o644);
+    expect(state.calls).toBe(1);
+    expect(await readFile(p, 'utf8')).toBe('saved outside');
+    expect(await readdir(sub)).toEqual(['note.md']);
+  });
+
+  it('waits when the first re-check finds the note locked, then renames after a match', async () => {
+    const sub = await mkdtemp(join(dir, 'first-check-locked-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    await chmod(p, 0o000);
+    let renames = 0;
+    const renameFn = async (from: string, to: string) => {
+      renames++;
+      await rename(from, to);
+    };
+    const sleep = () => chmod(p, 0o644);
+    await atomicWrite(p, 'new', {
+      expect: 'old',
+      renameFn,
+      renameRetry: { platform: 'win32', sleep },
+    });
+    expect(renames).toBe(1);
+    expect(await readFile(p, 'utf8')).toBe('new');
   });
 
   it('stops retrying when the re-check fails for a reason other than a lock', async () => {
@@ -484,30 +526,46 @@ describe('renameWithRetry (SHA-531)', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('runs beforeRetry before each retry, never before the first try', async () => {
+  it('runs check before every rename attempt, the first included', async () => {
     slept.length = 0;
     const order: string[] = [];
     const renameFn = async () => {
       order.push('rename');
       if (order.filter((o) => o === 'rename').length <= 2) throw locked('EBUSY');
     };
-    const beforeRetry = () => {
+    const check = () => {
       order.push('check');
     };
-    await renameWithRetry('a', 'b', { platform: 'win32', renameFn, sleep, beforeRetry });
-    expect(order).toEqual(['rename', 'check', 'rename', 'check', 'rename']);
+    await renameWithRetry('a', 'b', { platform: 'win32', renameFn, sleep, check });
+    expect(order).toEqual(['check', 'rename', 'check', 'rename', 'check', 'rename']);
   });
 
-  it('stops retrying when beforeRetry throws, and throws its error', async () => {
+  it('waits out a lock code from check, and renames only after a check that passes', async () => {
+    slept.length = 0;
+    const order: string[] = [];
+    const renameFn = async () => {
+      order.push('rename');
+    };
+    const check = () => {
+      order.push('check');
+      if (order.length <= 2) throw locked('EBUSY');
+    };
+    await renameWithRetry('a', 'b', { platform: 'win32', renameFn, sleep, check });
+    expect(order).toEqual(['check', 'check', 'check', 'rename']);
+    expect(slept).toEqual([10, 20]);
+  });
+
+  it('stops when check throws anything else, and never renames', async () => {
     slept.length = 0;
     const { calls, renameFn } = flaky(Number.POSITIVE_INFINITY);
-    const beforeRetry = () => {
+    const check = () => {
       throw new Error('changed');
     };
     await expect(
-      renameWithRetry('a', 'b', { platform: 'win32', renameFn, sleep, beforeRetry }),
+      renameWithRetry('a', 'b', { platform: 'win32', renameFn, sleep, check }),
     ).rejects.toThrow('changed');
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(0);
+    expect(slept).toEqual([]);
   });
 
   it('never retries off Windows', async () => {

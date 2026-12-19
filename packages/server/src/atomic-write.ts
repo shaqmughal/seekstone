@@ -74,13 +74,11 @@ export async function atomicWrite(
       await fh.close();
     }
     await beforeRename?.();
-    // Check again before every Windows retry too: the rename is retried
-    // because another writer has the note open, so that writer's save can
-    // finish while we wait.
+    // Check before every rename attempt, Windows retries included: the rename
+    // is retried because another writer has the note open, so that writer's
+    // save can finish while we wait. A read that hits the same lock waits too.
     const check = expect === undefined ? undefined : () => recheck(absPath, expect);
-    check?.();
-    const beforeRetry = check && (() => recheckUnlessLocked(check));
-    await renameWithRetry(tmpPath, absPath, { ...renameRetry, renameFn, beforeRetry });
+    await renameWithRetry(tmpPath, absPath, { ...renameRetry, renameFn, check });
   } catch (err) {
     // Don't leave the temp file in the vault when the write finally fails.
     await rm(tmpPath, { force: true }).catch(() => {});
@@ -108,21 +106,6 @@ function recheck(absPath: string, expect: string | null): void {
       : actual.length === expect.length && actual === expect;
   if (same) return;
   throw new WriteConflictError(absPath, actual === null ? null : contentHash(actual));
-}
-
-/**
- * The re-check before a Windows rename retry. A read that fails with a lock
- * code means the note is still held open, the same reason the rename failed:
- * keep waiting instead of failing the write. A conflict, or any other error,
- * still stops the retry.
- */
-function recheckUnlessLocked(check: () => void): void {
-  try {
-    check();
-  } catch (err) {
-    if (err instanceof WriteConflictError) throw err;
-    if (!TRANSIENT_WINDOWS_CODES.has((err as NodeJS.ErrnoException).code ?? '')) throw err;
-  }
 }
 
 /** Longest file name, in bytes, that ext4, APFS and NTFS all accept. */
@@ -178,8 +161,12 @@ export interface RenameRetryDeps {
   platform?: NodeJS.Platform;
   renameFn?: (from: string, to: string) => Promise<void>;
   sleep?: (ms: number) => Promise<void>;
-  /** Runs after each backoff, before the retry. If it throws, the retry stops with its error. */
-  beforeRetry?: () => void;
+  /**
+   * Runs right before every rename attempt, the first included. Its error is
+   * handled like the rename's: a Windows lock code waits and tries again
+   * (no rename without a check that passed), anything else throws.
+   */
+  check?: () => void;
 }
 
 /**
@@ -195,11 +182,12 @@ export async function renameWithRetry(
     platform = process.platform,
     renameFn = rename,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
-    beforeRetry,
+    check,
   }: RenameRetryDeps = {},
 ): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
+      check?.();
       await renameFn(from, to);
       return;
     } catch (err) {
@@ -209,7 +197,6 @@ export async function renameWithRetry(
         throw err;
       }
       await sleep(delay);
-      beforeRetry?.();
     }
   }
 }

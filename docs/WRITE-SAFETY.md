@@ -151,7 +151,9 @@ before the rename, and compares it with the text it read at the start
 note in between, the temp file is removed, nothing is written, and the call
 fails (§7). On Windows, a rename that finds the note locked by another
 program is retried for up to about 1.3 s, and the re-check runs again before
-each retry, since the program holding the note may be saving it. The other
+each retry, since the program holding the note may be saving it. A re-check
+whose read hits the same lock waits and reads again within that 1.3 s; the
+rename only ever follows a read that matched. The other
 write tools don't re-check yet. The re-check is a read and a compare, not a
 lock, so a save that lands between that read and the rename is still
 overwritten.
@@ -161,7 +163,8 @@ overwritten.
   note; one exclusive temp file per call; the folder fsync after the rename on
   Linux only, and a failed folder fsync still
   succeeding; a changed, deleted or unexpected destination is never renamed
-  over, including when the change lands during a Windows rename retry) and
+  over, including when the change lands during a Windows rename retry or
+  while the lock also blocks the read) and
   every write-tool test asserting exact post-write bytes.
 
 ### 5. Creates never clobber
