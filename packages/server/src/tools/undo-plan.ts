@@ -69,7 +69,9 @@ export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): U
 
   // Without the session's first row, a path's earliest remaining pre-image may
   // be one the session wrote, and paths only in the dropped rows are missing.
-  const truncated = entries.find((e) => e.files.length > 0)?.sessionStart !== true;
+  // A voided first row keeps the mark but has no files.
+  const first = entries.find((e) => e.files.length > 0 || e.sessionStart === true);
+  const truncated = first?.sessionStart !== true;
   const plan: UndoPlan = { restore: [], skipped: [], notUndoable: [] };
   for (const paths of groups.values()) {
     const at = (p: string) => state.get(p) as NonNullable<ReturnType<typeof state.get>>;

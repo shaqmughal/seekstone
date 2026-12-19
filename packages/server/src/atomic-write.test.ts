@@ -390,6 +390,23 @@ describe('atomicWrite expect: re-check before the rename (SHA-670)', () => {
     expect(await readdir(sub)).toEqual(['note.md']);
   });
 
+  it('stops retrying when the re-check fails for a reason other than a lock', async () => {
+    const sub = await mkdtemp(join(dir, 'retry-read-error-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    const { state, renameFn } = lockedOnce();
+    // While the rename waits, the note becomes a folder: reading it fails with EISDIR.
+    const sleep = async () => {
+      await rm(p);
+      await mkdir(p);
+    };
+    await expect(
+      atomicWrite(p, 'new', { expect: 'old', renameFn, renameRetry: { platform: 'win32', sleep } }),
+    ).rejects.toMatchObject({ code: 'EISDIR' });
+    expect(state.calls).toBe(1);
+    expect(await readdir(sub)).toEqual(['note.md']);
+  });
+
   it('still retries and renames on Windows when nothing changed during the lock', async () => {
     const sub = await mkdtemp(join(dir, 'retry-clean-'));
     const p = join(sub, 'note.md');

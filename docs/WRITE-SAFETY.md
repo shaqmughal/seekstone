@@ -386,7 +386,8 @@ the server logs a warning. A write whose re-check before the rename (§4)
 finds the note changed has already committed its row, so it replaces that
 row with the same void row before it returns the conflict, by rewriting the
 manifest atomically as compaction does, so a crash leaves the row or the void
-row. A pre-image no other row uses is deleted. That write then lists, undoes
+row. This void row keeps the row's `session`, `client` and `sessionStart`, so
+a session undo still finds where the session began. A pre-image no other row uses is deleted. That write then lists, undoes
 and keeps its `seq` like a failed append. If the void row can't be written,
 the server logs a warning and the row stays. It then looks like a crash
 between the journal commit and the write, described above: `undo_write`

@@ -998,7 +998,10 @@ export class Journal {
           const row = this.entries[i];
           if (row === undefined || isVoid(row)) return;
           const next = this.entries.slice();
-          next[i] = voidRow(seq, row.ts);
+          // Keep the session fields: a session undo finds its rows, and
+          // whether compaction dropped its first one, by them.
+          const { session, client, sessionStart } = row;
+          next[i] = { ...voidRow(seq, row.ts), session, client, sessionStart };
           this.rewriteManifest(next);
           this.entries = next;
           await this.dropOrphanBlobs(row);
@@ -1039,7 +1042,6 @@ export class Journal {
       this.blobSizes.delete(hash);
     }
   }
-
 }
 
 function unlinkLock(lockPath: string): void {
