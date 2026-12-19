@@ -380,13 +380,13 @@ another server that listed the failed row could have its `undo_write` for
 that `seq` find the new write. If even the cut fails, the row may stay, and
 the server logs a warning. A write whose re-check before the rename (§4)
 finds the note changed has already committed its row, so it replaces that
-row with the same void row before it returns the conflict, by rewriting the
-manifest atomically as compaction does, so a crash leaves the row or the void
-row. A pre-image no other row uses is deleted. That write then lists, undoes
-and keeps its `seq` like a failed append. If the void row can't be written,
-the server logs a warning and the row stays. It then looks like a crash
-between the journal commit and the write, described above: `undo_write`
-reports a conflict for it rather than restoring. Retention has two caps, and they evict differently. Over
+row with the same void row before it returns the conflict, by an atomic
+manifest rewrite, so a crash leaves the row or the void row. A pre-image no
+other row uses is deleted. That write then lists, undoes and keeps its `seq`
+like a failed append. If the void row can't be written, the row stays and the
+server logs a warning. `undo_write` then reports a conflict for it, as after a
+crash before the write, unless the outside save matches what the write would
+have written; then it restores. Retention has two caps, and they evict differently. Over
 `SEEKSTONE_HISTORY_MAX_SIZE` (default 50 MB of stored pre-images), the oldest
 entries' pre-images are deleted but their rows stay, listed with
 `undoable: false`; the entry just committed is never evicted this way. The
