@@ -241,7 +241,7 @@ describe('appendNote re-check before the rename (SHA-670)', () => {
       { path: 'note.md', preHash: contentHash('one\n'), postHash: contentHash(after) },
     ];
     const row = { seq: 1, ts, tool: 'append_note', files, session: journal.session, client: null };
-    expect(text).toBe(`${JSON.stringify(row)}\n`);
+    expect(text).toBe(`${JSON.stringify({ ...row, sessionStart: true })}\n`);
     await rm(vault, { recursive: true, force: true });
   });
 });
