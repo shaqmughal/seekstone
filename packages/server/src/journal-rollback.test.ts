@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -154,6 +154,21 @@ describe('Journal: a failed append', () => {
     await write(j, 'c');
     expect(tools(j)).toEqual(['3c', '1a']);
     expect(tools(await Journal.open(vault, BIG))).toEqual(['3c', '1a']);
+  });
+
+  it('marks the first row that commits, not the one that was voided', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    fail.manifestFsync = true;
+    await expect(write(j, 'a')).rejects.toThrow(/EIO/);
+    await write(j, 'b');
+    const rows = (await readFile(join(vault, HISTORY_DIR, 'manifest.jsonl'), 'utf8'))
+      .split('\n')
+      .filter((l) => l !== '')
+      .map((l) => JSON.parse(l));
+    expect(rows.map((r) => [r.tool, r.sessionStart])).toEqual([
+      ['void', undefined],
+      ['b', true],
+    ]);
   });
 
   it('leaves no row when the first append to a new manifest fails', async () => {
@@ -430,7 +445,7 @@ describe('Journal.voidEntry: the row of a write that lost its re-check (SHA-670)
     expect(warnings).toEqual([]);
   });
 
-  it('replaces the last row in place; another process stops listing it, seq kept', async () => {
+  it('replaces the last row by a rewrite; another process stops listing it, seq kept', async () => {
     const j = await Journal.open(vault, BIG, { log });
     const other = await Journal.open(vault, BIG);
     await write(j, 'a');
@@ -442,43 +457,53 @@ describe('Journal.voidEntry: the row of a write that lost its re-check (SHA-670)
     await j.voidEntry(2); // already void, and an unknown seq: no change
     await j.voidEntry(9);
     expect(await lines()).toEqual([before[0], voidLine(2, j.get(2)?.ts), '']);
-    expect(seen.calls.filter((c) => c === 'open:r+')).toHaveLength(1);
+    expect(seen.calls.filter((c) => c === 'open:r+' || c === 'ftruncate')).toEqual([]);
     await other.refresh();
     expect(tools(other)).toEqual(['1a']);
     await write(other, 'c');
     expect(tools(other)).toEqual(['3c', '1a']);
   });
 
-  it('frees a pre-image only the voided row used, and keeps one another row shares', async () => {
+  it('a kill while voiding the last row never frees its seq', async () => {
     const j = await Journal.open(vault, BIG, { log });
-    await journalWrite({ journal: j }, 'a', 'a.md', 'shared', 'x');
-    await journalWrite({ journal: j }, 'b', 'b.md', 'shared', 'y');
-    await journalWrite({ journal: j }, 'c', 'c.md', 'only c', 'z');
-    const blobs = async () => (await readdir(join(vault, HISTORY_DIR, 'blobs'))).sort();
-    expect(await blobs()).toEqual([contentHash('only c'), contentHash('shared')].sort());
-    await j.voidEntry(3); // the last row, replaced in place
-    await j.voidEntry(2); // a row that is not last: a rewrite; seq 1 still uses its blob
-    expect(await blobs()).toEqual([contentHash('shared')]);
-    for (const journal of [j, await Journal.open(vault, BIG)]) {
-      expect(journal.storedBytes).toBe('shared'.length);
-      expect(await journal.preimage(contentHash('shared'))).toBe('shared');
-    }
-    expect(warnings).toEqual([]);
+    await write(j, 'a');
+    await write(j, 'b');
+    seen.crash.cut = '';
+    fail.voidWrite = 'crash'; // an in-place void stops here, after the cut
+    await j.voidEntry(2);
+    const atKill = seen.crash.cut || (await lines()).join('\n');
+    await writeFile(join(vault, HISTORY_DIR, 'manifest.jsonl'), atKill, 'utf8');
+    const reopened = await Journal.open(vault, BIG);
+    await write(reopened, 'c');
+    expect(tools(reopened)).toEqual(['3c', '1a']);
   });
 
-  it.each([
-    ['in place, and writes the row back', 1],
-    ['by a rewrite, and leaves the row', 2],
-  ])('logs a warning when voiding fails %s', async (_, rows) => {
+  it('removes the pre-image only the voided row used, and keeps a shared one', async () => {
     const j = await Journal.open(vault, BIG, { log });
-    for (let n = 1; n <= rows; n++) await write(j, `w${n}`);
+    const blob = (s: string) => join(vault, HISTORY_DIR, 'blobs', contentHash(s));
+    await write(j, 'a'); // pre-image 'v1'
+    await journalWrite({ journal: j }, 'b', 'b.md', 'only b', 'x');
+    await write(j, 'c'); // 'v1' again
+    const bytes = j.storedBytes;
+    await j.voidEntry(2);
+    await j.voidEntry(3);
+    await expect(readFile(blob('only b'), 'utf8')).rejects.toThrow(/ENOENT/);
+    expect(await readFile(blob('v1'), 'utf8')).toBe('v1');
+    expect(j.storedBytes).toBe(bytes - 'only b'.length);
+    expect((await Journal.open(vault, BIG)).storedBytes).toBe(bytes - 'only b'.length);
+    expect(j.list().writes.map((w) => [w.seq, w.undoable])).toEqual([[1, true]]);
+  });
+
+  it('logs a warning when voiding fails, and leaves the row', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    await write(j, 'w1');
     const before = await lines();
-    if (rows === 1) fail.voidWrite = 'error';
-    else fail.manifestRename = true;
+    fail.manifestRename = true;
     await j.voidEntry(1);
-    expect([fail.voidWrite, fail.manifestRename]).toEqual(['', false]);
+    expect(fail.manifestRename).toBe(false);
     expect(await lines()).toEqual(before);
     expect(warnings).toEqual(['journal: could not void the row of a write that was not made']);
-    expect(tools(j).at(-1)).toBe('1w1');
+    expect(tools(j)).toEqual(['1w1']);
+    expect(await readFile(join(vault, HISTORY_DIR, 'blobs', contentHash('v1')), 'utf8')).toBe('v1');
   });
 });
