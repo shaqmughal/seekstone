@@ -215,12 +215,8 @@ function exactIno(ino: number, exact: () => bigint | undefined): number | bigint
   return Number.isSafeInteger(ino) ? ino : (exact() ?? ino);
 }
 
-/**
- * Sync calls, as in `AuditLog.record`: cheaper than four thread-pool round
- * trips. Returns the file's change time after the append, read once the
- * handle is closed (a file system may update it on close).
- */
-function appendDurable(dest: string, data: Buffer): number {
+/** Sync calls, as in `AuditLog.record`: cheaper than four thread-pool round trips. */
+function appendDurable(dest: string, data: Buffer): void {
   const fd = openSync(dest, 'a');
   try {
     writeAll(fd, data);
@@ -228,7 +224,20 @@ function appendDurable(dest: string, data: Buffer): number {
   } finally {
     closeSync(fd);
   }
-  return statSync(dest).ctimeMs;
+}
+
+/**
+ * The file's change time, or -1 ("reread") if it can't be read. Called after
+ * an append whose handle is closed (a file system may update it on close).
+ * Never throws: the append is durable, and a failed cache read must not
+ * turn it into a failed commit.
+ */
+function ctimeAfterAppend(dest: string): number {
+  try {
+    return statSync(dest).ctimeMs;
+  } catch {
+    return -1;
+  }
 }
 
 /**
@@ -779,8 +788,7 @@ export class Journal {
     }
     const line = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
     try {
-      // Our own append changes the change time; keep the next `load` to one stat.
-      this.manifestCtime = appendDurable(this.manifestPath, line);
+      appendDurable(this.manifestPath, line);
     } catch (err) {
       // Part of the line, or all of it, may be on disk, and the caller won't
       // write the note. Replace it so it never loads as committed. Nothing is
@@ -788,6 +796,9 @@ export class Journal {
       this.rollBackAppend(entry);
       throw err;
     }
+    // Our own append changes the change time; keep the next `load` to one stat.
+    // Outside the try: the row is durable, so a failed stat only forces a reread.
+    this.manifestCtime = ctimeAfterAppend(this.manifestPath);
     this.manifestOffset += line.length;
     this.lastLine = line;
     this.nextSeq++;

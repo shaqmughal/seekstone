@@ -12,6 +12,9 @@ const REUSED_INO = 4242;
 const isManifest = (p: unknown) => String(p).endsWith('manifest.jsonl');
 // Path stats and opens of the manifest, to pin `load`'s one-stat fast path.
 const calls = vi.hoisted(() => ({ stats: 0, opens: 0 }));
+// When set, the first path stat of the manifest after an append's handle is
+// closed throws, as an I/O error would.
+const fail = vi.hoisted(() => ({ statAfterAppend: false, armed: false, fds: new Set<number>() }));
 const reused = <T extends { ino: number | bigint }>(st: T): T =>
   Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
     ino: typeof st.ino === 'bigint' ? BigInt(REUSED_INO) : REUSED_INO,
@@ -26,9 +29,23 @@ vi.mock('node:fs', async (importOriginal) => {
     );
     if (!st || !isManifest(path)) return st;
     calls.stats++;
+    if (fail.armed) {
+      fail.armed = false;
+      throw Object.assign(new Error('EIO: i/o error, stat'), { code: 'EIO' });
+    }
     return reused(st);
   }) as typeof fs.statSync;
-  return { ...fs, statSync, default: { ...fs, statSync } };
+  const openSync = ((path: string, flags: string, mode?: number) => {
+    const fd = fs.openSync(path, flags, mode);
+    if (isManifest(path) && flags === 'a') fail.fds.add(fd);
+    return fd;
+  }) as typeof fs.openSync;
+  const closeSync = ((fd: number) => {
+    fs.closeSync(fd);
+    if (fail.fds.delete(fd) && fail.statAfterAppend) fail.armed = true;
+  }) as typeof fs.closeSync;
+  const mocked = { statSync, openSync, closeSync };
+  return { ...fs, ...mocked, default: { ...fs, ...mocked } };
 });
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -50,6 +67,7 @@ beforeEach(async () => {
   vault = await mkdtemp(join(tmpdir(), 'seekstone-journal-ctime-'));
 });
 afterEach(async () => {
+  fail.statAfterAppend = fail.armed = false;
   await rm(vault, { recursive: true, force: true });
 });
 
@@ -88,5 +106,28 @@ describe('Journal: another process compacts the manifest onto a reused inode', (
     calls.stats = calls.opens = 0;
     expect(await a.refresh()).toBe(false);
     expect(calls).toEqual({ stats: 1, opens: 0 });
+  });
+
+  it('keeps a durable append when the stat after it fails, and rereads next time', async () => {
+    const a = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 1e6 });
+    await journalWrite({ journal: a }, 'w1', 'n1.md', 'p1', 'x');
+    fail.statAfterAppend = true;
+    // The row is on disk and fsynced: the commit stands, with no void row.
+    const entry = await journalWrite({ journal: a }, 'w2', 'n2.md', 'p2', 'x');
+    expect(fail.armed).toBe(false);
+    fail.statAfterAppend = false;
+    expect(entry?.seq).toBe(2);
+    expect(a.list().writes.map((w) => [w.seq, w.tool])).toEqual([
+      [2, 'w2'],
+      [1, 'w1'],
+    ]);
+    // The change time is unknown, so the next load reads; then it settles.
+    expect(await a.refresh()).toBe(true);
+    expect(await a.refresh()).toBe(false);
+    const b = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 1e6 });
+    expect(b.list().writes.map((w) => [w.seq, w.tool])).toEqual([
+      [2, 'w2'],
+      [1, 'w1'],
+    ]);
   });
 });
