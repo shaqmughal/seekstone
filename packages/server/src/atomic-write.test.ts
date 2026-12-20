@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 import { classify, walkVault } from '@seekstone/core/walk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { atomicWrite, renameWithRetry } from './atomic-write.js';
+import { atomicWrite, renameWithRetry, WriteConflictError } from './atomic-write.js';
+import { contentHash } from './content-hash.js';
 
 let dir: string;
 
@@ -278,6 +279,52 @@ describe('atomicWrite temp files (SHA-567)', () => {
     expect(await readFile(p, 'utf8')).toBe('long');
     expect(Buffer.byteLength(basename(paths[0] ?? ''))).toBeLessThanOrEqual(255);
     expect(await readdir(sub)).toEqual([basename(p)]);
+  });
+});
+
+describe('atomicWrite expect: re-check before the rename (SHA-670)', () => {
+  /** A note at `p` holding `old`, an outside edit (`edit`) run by the seam, and a recorded rename. */
+  async function setUp(name: string, old: string | null, edit: (p: string) => Promise<void>) {
+    const sub = await mkdtemp(join(dir, `${name}-`));
+    const p = join(sub, 'note.md');
+    if (old !== null) await writeFile(p, old, 'utf8');
+    const renames: string[] = [];
+    const renameFn = async (from: string, to: string) => {
+      renames.push(from);
+      await rename(from, to);
+    };
+    return { sub, p, renames, deps: { beforeRename: () => edit(p), renameFn } };
+  }
+  const put = (text: string) => (p: string) => writeFile(p, text, 'utf8');
+  const noEdit = async () => {};
+
+  it.each([
+    ['the note still holds the expected text', 'old', 'old', noEdit],
+    ['a create finds nothing there (expect: null)', null, null, noEdit],
+    ['expect is omitted, over an outside edit', 'old', undefined, put('edited outside')],
+  ] as const)('renames when %s', async (_, old, expected, edit) => {
+    const { sub, p, renames, deps } = await setUp('match', old, edit);
+    await atomicWrite(p, 'new', expected === undefined ? deps : { ...deps, expect: expected });
+    expect(await readFile(p, 'utf8')).toBe('new');
+    expect(renames).toHaveLength(1);
+    expect(await readdir(sub)).toEqual(['note.md']);
+  });
+
+  it.each([
+    ['an edited note', 'old', 'old', put('edited outside'), contentHash('edited outside')],
+    ['an edit of the same length', 'old', 'old', put('OLD'), contentHash('OLD')],
+    ['a deleted note', 'old', 'old', (p: string) => rm(p), null],
+    ['an unexpected file (expect: null)', null, null, put('made'), contentHash('made')],
+  ] as const)('keeps %s, throws WriteConflictError and never renames', async (...c) => {
+    const [, old, expected, edit, actual] = c;
+    const { sub, p, renames, deps } = await setUp('conflict', old, edit);
+    const err = await atomicWrite(p, 'new', { ...deps, expect: expected }).catch((e) => e);
+    expect(err).toBeInstanceOf(WriteConflictError);
+    expect(err).toMatchObject({ path: p, actualHash: actual });
+    expect(renames).toEqual([]);
+    // Only the outside state is left: the temp file is gone.
+    expect(await readdir(sub)).toEqual(actual === null ? [] : ['note.md']);
+    if (actual !== null) expect(contentHash(await readFile(p, 'utf8'))).toBe(actual);
   });
 });
 

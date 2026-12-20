@@ -795,9 +795,7 @@ export class Journal {
    * written, the cut alone stays and the seq is free again.
    */
   private rollBackAppend(failed: JournalEntry): void {
-    // `undoOf` its own seq: an older server's default undo skips it as an undo.
-    const { seq, ts } = failed;
-    const entry: JournalEntry = { seq, ts, tool: VOID_TOOL, files: [], undoOf: seq };
+    const entry = voidRow(failed.seq, failed.ts);
     const line = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
     try {
       const fd = openSync(this.manifestPath, 'r+');
@@ -963,13 +961,61 @@ export class Journal {
       await dropBlobs(this.entries[i] as JournalEntry);
     }
     if (rewrite) {
-      const lines = this.entries.map((e) => `${JSON.stringify(e)}\n`);
-      writeDurable(this.manifestPath, lines.join(''));
-      const st = statSync(this.manifestPath);
-      this.manifestIno = exactIno(st.ino, () => statSync(this.manifestPath, { bigint: true }).ino);
-      this.manifestOffset = st.size;
-      this.lastLine = Buffer.from(lines.at(-1) ?? '', 'utf8');
+      this.rewriteManifest(this.entries);
       this.log?.debug('journal: manifest compacted', { entries: this.entries.length });
+    }
+  }
+
+  /** Called with the lock held. Replace the manifest atomically with `entries`' rows. */
+  private rewriteManifest(entries: JournalEntry[]): void {
+    const lines = entries.map((e) => `${JSON.stringify(e)}\n`);
+    writeDurable(this.manifestPath, lines.join(''));
+    const st = statSync(this.manifestPath);
+    this.manifestIno = exactIno(st.ino, () => statSync(this.manifestPath, { bigint: true }).ino);
+    this.manifestOffset = st.size;
+    this.tailBytes = 0;
+    this.lastLine = Buffer.from(lines.at(-1) ?? '', 'utf8');
+  }
+
+  /**
+   * Replace row `seq` with a void row (same seq and ts), for a write that
+   * never landed: the re-check before the rename found the note changed
+   * (SHA-670). The manifest is rewritten atomically, as compaction does, even
+   * for the last row: cutting that row first would free its seq if the
+   * process stopped before the void row was written. Never throws: if
+   * voiding fails it logs a warning and the row stays, which reads like a
+   * crash between the journal commit and the write (WRITE-SAFETY §9).
+   */
+  async voidEntry(seq: number): Promise<void> {
+    try {
+      await this.enqueue(() =>
+        this.withLock(async () => {
+          // As in `commit`: catch up with other processes first.
+          if (!this.lastLineOnDisk()) this.manifestIno = -1;
+          await this.load(this.tailBytes > 0);
+          const i = this.entries.findIndex((e) => e.seq === seq);
+          const row = this.entries[i];
+          if (row === undefined || isVoid(row)) return;
+          const next = this.entries.slice();
+          next[i] = voidRow(seq, row.ts);
+          this.rewriteManifest(next);
+          this.entries = next;
+          // Eviction reaches a pre-image only through a row: remove one no row uses now.
+          const used = new Set(next.flatMap((e) => e.files.map((f) => f.preHash)));
+          for (const { preHash: hash } of row.files) {
+            if (hash === null || used.has(hash) || !this.blobSizes.has(hash)) continue;
+            await rm(join(this.blobDir, hash), { force: true });
+            this.totalBytes -= this.blobSizes.get(hash) ?? 0;
+            this.blobSizes.delete(hash);
+          }
+        }),
+      );
+    } catch (err) {
+      this.manifestIno = -1;
+      this.log?.warn('journal: could not void the row of a write that was not made', {
+        seq,
+        error: String(err),
+      });
     }
   }
 }
@@ -1235,9 +1281,14 @@ export async function journalWrite(
   path: string,
   pre: string | null,
   post: string | null,
-): Promise<void> {
-  if (!ctx.journal) return;
+): Promise<JournalEntry | undefined> {
+  if (!ctx.journal) return undefined;
   const txn = ctx.journal.begin(tool);
   await txn.add(path, pre, post);
-  await txn.commit();
+  return txn.commit();
+}
+
+/** SHA-662's void row for `seq`. `undoOf` its own seq: an older server's default undo skips it as an undo. */
+function voidRow(seq: number, ts: string): JournalEntry {
+  return { seq, ts, tool: VOID_TOOL, files: [], undoOf: seq };
 }
