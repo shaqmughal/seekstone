@@ -206,17 +206,11 @@ function writeDurable(dest: string, content: string): void {
 }
 
 /**
- * An inode that compares exactly. As a number, an inode past 2^53 (NTFS file
- * ids usually are) is rounded, and two files can look the same; then a
- * second, bigint stat gives the exact id. A safe number is kept as it is, so
- * the usual case costs no extra stat and no BigInt allocation.
+ * Sync calls, as in `AuditLog.record`: cheaper than four thread-pool round
+ * trips. Returns the file's change time after the append, read once the
+ * handle is closed (a file system may update it on close).
  */
-function exactIno(ino: number, exact: () => bigint | undefined): number | bigint {
-  return Number.isSafeInteger(ino) ? ino : (exact() ?? ino);
-}
-
-/** Sync calls, as in `AuditLog.record`: cheaper than four thread-pool round trips. */
-function appendDurable(dest: string, data: Buffer): void {
+function appendDurable(dest: string, data: Buffer): bigint {
   const fd = openSync(dest, 'a');
   try {
     writeAll(fd, data);
@@ -224,6 +218,7 @@ function appendDurable(dest: string, data: Buffer): void {
   } finally {
     closeSync(fd);
   }
+  return statSync(dest, { bigint: true }).ctimeNs;
 }
 
 /**
@@ -252,9 +247,15 @@ export class Journal {
   private nextSeq = 1;
   /** Set once this instance has committed a row, which carries `sessionStart`. */
   private started = false;
-  /** Identity and length of the manifest as last read; a new inode means it was compacted. */
-  /** The manifest's inode, exact (see `exactIno`). */
-  private manifestIno: number | bigint = -1;
+  /**
+   * Identity and length of the manifest as last read; a new inode means it
+   * was compacted. Inode and change time come from bigint stats: as a number,
+   * an inode past 2^53 (NTFS file ids usually are) is rounded (SHA-686). A
+   * freed inode can be reused by a later compaction, so the change time is
+   * compared too (SHA-688). -1n means "reread".
+   */
+  private manifestIno = -1n;
+  private manifestCtime = -1n;
   private manifestOffset = 0;
   /** Bytes after the last newline: an append in flight, or torn by a crash. */
   private tailBytes = 0;
@@ -387,24 +388,26 @@ export class Journal {
   /** One (sync) stat when nothing changed. Only whole lines are read. */
   private async load(reread = false): Promise<boolean> {
     const known = this.manifestOffset + this.tailBytes;
-    const now = statSync(this.manifestPath, { throwIfNoEntry: false });
+    const now = statSync(this.manifestPath, { throwIfNoEntry: false, bigint: true });
     if (!now) return false;
-    const ino = exactIno(
-      now.ino,
-      () => statSync(this.manifestPath, { throwIfNoEntry: false, bigint: true })?.ino,
-    );
-    if (!reread && ino === this.manifestIno && now.size === known) return false;
+    if (
+      !reread &&
+      now.ino === this.manifestIno &&
+      now.ctimeNs === this.manifestCtime &&
+      Number(now.size) === known
+    )
+      return false;
     const fh = await open(this.manifestPath, 'r');
     let buf: Buffer;
     let start: number;
     try {
-      const st = await fh.stat();
-      const stIno = Number.isSafeInteger(st.ino) ? st.ino : (await fh.stat({ bigint: true })).ino;
+      const st = await fh.stat({ bigint: true });
+      const size = Number(st.size);
       const read = async (from: number): Promise<Buffer> => {
-        const b = Buffer.alloc(st.size - from);
+        const b = Buffer.alloc(size - from);
         return b.subarray(0, (await fh.read(b, 0, b.length, from)).bytesRead);
       };
-      let replaced = stIno !== this.manifestIno || st.size < this.manifestOffset;
+      let replaced = st.ino !== this.manifestIno || size < this.manifestOffset;
       start = replaced ? 0 : this.manifestOffset - this.lastLine.length;
       buf = await read(start);
       if (!replaced) {
@@ -422,9 +425,11 @@ export class Journal {
       }
       if (replaced) {
         this.entries = [];
-        this.manifestIno = stIno;
+        this.manifestIno = st.ino;
         this.lastLine = Buffer.alloc(0);
       }
+      // The change time of what we read: a later append or compaction changes it.
+      this.manifestCtime = st.ctimeNs;
     } finally {
       await fh.close();
     }
@@ -715,7 +720,7 @@ export class Journal {
     // than trust the size: another process may have cut it off and appended
     // a whole row of exactly the same length. The same goes for a row another
     // process rolled back and replaced: then reread from the start.
-    if (!this.lastLineOnDisk()) this.manifestIno = -1;
+    if (!this.lastLineOnDisk()) this.manifestIno = -1n;
     await this.load(this.tailBytes > 0);
     // A blob stored before the lock may have been evicted since by another
     // process (shared with an old entry). Our cache can't tell: a refresh may
@@ -759,7 +764,8 @@ export class Journal {
     }
     const line = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
     try {
-      appendDurable(this.manifestPath, line);
+      // Our own append changes the change time; keep the next `load` to one stat.
+      this.manifestCtime = appendDurable(this.manifestPath, line);
     } catch (err) {
       // Part of the line, or all of it, may be on disk, and the caller won't
       // write the note. Replace it so it never loads as committed. Nothing is
@@ -777,7 +783,7 @@ export class Journal {
     } catch (err) {
       // The entry is committed, so the write goes ahead. The old rows are
       // still in the manifest: reread it, and the next commit compacts again.
-      this.manifestIno = -1;
+      this.manifestIno = -1n;
       this.log?.warn('journal: manifest compaction failed; retrying on the next write', {
         error: String(err),
       });
@@ -823,7 +829,7 @@ export class Journal {
     } catch (err) {
       // The row may stay. Reread the manifest from the start next time
       // instead of trusting our offsets.
-      this.manifestIno = -1;
+      this.manifestIno = -1n;
       this.log?.warn('journal: could not roll back a failed manifest append', {
         error: String(err),
       });
@@ -970,9 +976,10 @@ export class Journal {
   private rewriteManifest(entries: JournalEntry[]): void {
     const lines = entries.map((e) => `${JSON.stringify(e)}\n`);
     writeDurable(this.manifestPath, lines.join(''));
-    const st = statSync(this.manifestPath);
-    this.manifestIno = exactIno(st.ino, () => statSync(this.manifestPath, { bigint: true }).ino);
-    this.manifestOffset = st.size;
+    const st = statSync(this.manifestPath, { bigint: true });
+    this.manifestIno = st.ino;
+    this.manifestCtime = st.ctimeNs;
+    this.manifestOffset = Number(st.size);
     this.tailBytes = 0;
     this.lastLine = Buffer.from(lines.at(-1) ?? '', 'utf8');
   }
@@ -991,7 +998,7 @@ export class Journal {
       await this.enqueue(() =>
         this.withLock(async () => {
           // As in `commit`: catch up with other processes first.
-          if (!this.lastLineOnDisk()) this.manifestIno = -1;
+          if (!this.lastLineOnDisk()) this.manifestIno = -1n;
           await this.load(this.tailBytes > 0);
           const i = this.entries.findIndex((e) => e.seq === seq);
           const row = this.entries[i];
@@ -1011,7 +1018,7 @@ export class Journal {
         }),
       );
     } catch (err) {
-      this.manifestIno = -1;
+      this.manifestIno = -1n;
       this.log?.warn('journal: could not void the row of a write that was not made', {
         seq,
         error: String(err),
