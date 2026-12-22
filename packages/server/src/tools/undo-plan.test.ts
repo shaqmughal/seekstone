@@ -225,3 +225,32 @@ describe('planSessionUndo with a compacted journal', () => {
     }
   });
 });
+
+describe('planSessionUndo after a voided write', () => {
+  it("still finds the session's start when its first write lost the re-check", async () => {
+    const vault = await mkdtemp(join(tmpdir(), 'undo-plan-'));
+    try {
+      const j = await Journal.open(
+        vault,
+        { maxBytes: 1e9, maxEntries: 100 },
+        { session: 'bbbbbbbb' },
+      );
+      await journalWrite({ journal: j }, 'append_note', 'A.md', 'a0', 'a1');
+      await j.voidEntry(1); // an outside save won; nothing was written
+      await journalWrite({ journal: j }, 'append_note', 'A.md', 'a0', 'a2');
+      const p = planSessionUndo(j.since(0), {
+        currentHash: () => contentHash('a2'),
+        hasPreimage: (h) => j.hasPreimage(h),
+        visible: () => true,
+        writable: () => true,
+      });
+      expect(p).toEqual({
+        restore: [{ path: 'A.md', to: 'previous' }],
+        skipped: [],
+        notUndoable: [],
+      });
+    } finally {
+      await rm(vault, { recursive: true, force: true });
+    }
+  });
+});

@@ -145,11 +145,27 @@ removes the temp file it created. If a crash leaves one behind, it stays out
 of the vault: the leading dot hides it from Obsidian and the file watcher, and
 the index walk never treats the `.seekstone-tmp` extension as a note.
 
+`append_note` reads the note again after the temp file is closed and right
+before the rename, and compares it with the text it read at the start
+(SHA-670). If an outside save (Obsidian, a sync client) changed or deleted the
+note in between, the temp file is removed, nothing is written, and the call
+fails (§7). On Windows, a rename that finds the note locked by another
+program is retried for up to about 1.3 s, and the re-check runs again before
+each retry, since the program holding the note may be saving it. A re-check
+whose read hits the same lock waits and reads again within that 1.3 s; the
+rename only ever follows a read that matched. The other
+write tools don't re-check yet. The re-check is a read and a compare, not a
+lock, so a save that lands between that read and the rename is still
+overwritten.
+
 - Proven by: [`atomic-write.test.ts`](../packages/server/src/atomic-write.test.ts)
   (the open, write, sync, close, rename order; a failed sync keeps the old
   note; one exclusive temp file per call; the folder fsync after the rename on
   Linux only, and a failed folder fsync still
-  succeeding) and every write-tool test asserting exact post-write bytes.
+  succeeding; a changed, deleted or unexpected destination is never renamed
+  over, including when the change lands during a Windows rename retry or
+  while the lock also blocks the read) and
+  every write-tool test asserting exact post-write bytes.
 
 ### 5. Creates never clobber
 
@@ -202,7 +218,13 @@ writes, and the note is not locked in between, so an outside edit that lands
 in that window is overwritten without a conflict. The journal holds the bytes
 read before the check, so `undo_write` can't bring that edit back. The window
 includes the journal write, which can wait up to 60 seconds for the journal
-lock when another server process holds it. For `move_note`, `prevHash` guards the source
+lock when another server process holds it. `append_note` checks again at the
+end of that window, with or without `prevHash` (§4): if the note no longer
+holds the text it read, it writes nothing and fails with `hash_conflict` and
+`stage: "write"`. There `expected` is the hash of the text it read and
+`actual` the hash of what is on disk now, or `null` if the note was deleted.
+For it, the window left is the re-check itself: the time between reading the
+note again and the rename. For `move_note`, `prevHash` guards the source
 note only. With `overwrite: true`, an existing destination is replaced without
 a hash check; the journal keeps its old content, so `undo_write` can bring it
 back.
@@ -363,7 +385,17 @@ upgrading. If the void row can't be written, or the server stops before
 writing it, the cut alone stays; the next write then reuses that `seq`, and
 another server that listed the failed row could have its `undo_write` for
 that `seq` find the new write. If even the cut fails, the row may stay, and
-the server logs a warning. Retention has two caps, and they evict differently. Over
+the server logs a warning. A write whose re-check before the rename (§4)
+finds the note changed has already committed its row, so it replaces that
+row with the same void row before it returns the conflict, by an atomic
+manifest rewrite, so a crash leaves the row or the void row. This void row
+keeps the row's `session`, `client` and `sessionStart`, so a session undo
+still finds where the session began. A pre-image no other row uses is
+deleted. That write then lists, undoes and keeps its `seq` like a failed
+append. If the void row can't be written, the row stays and the server logs a
+warning. `undo_write` then reports a conflict for it, as after a crash before
+the write, unless the outside save matches what the write would have written;
+then it restores. Retention has two caps, and they evict differently. Over
 `SEEKSTONE_HISTORY_MAX_SIZE` (default 50 MB of stored pre-images), the oldest
 entries' pre-images are deleted but their rows stay, listed with
 `undoable: false`; the entry just committed is never evicted this way. The
@@ -441,7 +473,11 @@ agent itself can drive.
   [`journal-rollback.test.ts`](../packages/server/src/journal-rollback.test.ts)
   (a failed append leaves only a void row that keeps its `seq`, another
   process that read the row rereads the manifest before it writes, a failed
-  compaction doesn't fail the write),
+  compaction doesn't fail the write, the row of a write that lost the re-check
+  is voided by an atomic rewrite that a kill can't use to free its `seq` and
+  that deletes a pre-image no row uses, and a failed void leaves the row),
+  [`append_note.test.ts`](../packages/server/src/tools/append_note.test.ts)
+  (an outside edit before the rename survives and its write is void),
   [`boot-session.test.ts`](../packages/server/src/boot-session.test.ts) (two
   server processes stamp different sessions and the client name, `list_writes`
   filters by session, an older row lists with nulls and can be undone), and the harness `undo-roundtrip` op — a

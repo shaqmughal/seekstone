@@ -1,9 +1,10 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { contentHash } from './content-hash.js';
 import type { ServerContext } from './context.js';
-import { HISTORY_DIR, Journal, journalWrite } from './journal.js';
+import { HISTORY_DIR, Journal, type JournalEntry, journalWrite } from './journal.js';
 import { PERMISSIVE_POLICY } from './policy.js';
 import { listWrites } from './tools/list_writes.js';
 import { undoWrite } from './tools/undo_write.js';
@@ -418,5 +419,129 @@ describe('Journal: a failed compaction', () => {
     expect(await manifestRows()).toEqual(['c', 'd']);
     expect(tools(j)).toEqual(['4d', '3c']);
     expect(tools(await Journal.open(vault, CAP))).toEqual(['4d', '3c']);
+  });
+});
+
+describe('Journal.voidEntry: the row of a write that lost its re-check (SHA-670)', () => {
+  const lines = async () =>
+    (await readFile(join(vault, HISTORY_DIR, 'manifest.jsonl'), 'utf8')).split('\n');
+  /** The void row for a manifest line: same seq, ts and session fields. */
+  const voidLine = (line = '') => {
+    const { seq, ts, session, client } = JSON.parse(line) as JournalEntry;
+    return JSON.stringify({ seq, ts, tool: 'void', files: [], undoOf: seq, session, client });
+  };
+
+  it('voids a row that is not last; the rows around it stay intact and undoable', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    for (const t of ['a', 'b', 'c']) await write(j, t);
+    const before = await lines();
+    await j.voidEntry(2);
+    expect(await lines()).toEqual([before[0], voidLine(before[1]), before[2], '']);
+    for (const journal of [j, await Journal.open(vault, BIG)]) {
+      expect(journal.list().writes.map((w) => [w.seq, w.undoable])).toEqual([
+        [3, true],
+        [1, true],
+      ]);
+      expect(journal.latestUndoable()?.seq).toBe(3);
+      expect(await journal.preimage(journal.get(1)?.files[0]?.preHash ?? '')).toBe('v1');
+    }
+    expect(warnings).toEqual([]);
+  });
+
+  it("keeps the row's session, client and session-start mark", async () => {
+    const j = await Journal.open(vault, BIG, { log, session: 'cccccccc' });
+    await write(j, 'a');
+    await write(j, 'b');
+    const first = j.since(0)[0];
+    await j.voidEntry(1);
+    for (const journal of [j, await Journal.open(vault, BIG)]) {
+      expect(journal.since(0)[0]).toEqual({
+        seq: 1,
+        ts: first?.ts,
+        tool: 'void',
+        files: [],
+        undoOf: 1,
+        session: 'cccccccc',
+        client: first?.client,
+        sessionStart: true,
+      });
+    }
+  });
+
+  it('replaces the last row by a rewrite; another process stops listing it, seq kept', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    const other = await Journal.open(vault, BIG);
+    await write(j, 'a');
+    await write(j, 'b');
+    await other.refresh();
+    const before = await lines();
+    seen.calls.length = 0;
+    await j.voidEntry(2);
+    await j.voidEntry(2); // already void, and an unknown seq: no change
+    await j.voidEntry(9);
+    expect(await lines()).toEqual([before[0], voidLine(before[1]), '']);
+    expect(seen.calls.filter((c) => c === 'open:r+' || c === 'ftruncate')).toEqual([]);
+    await other.refresh();
+    expect(tools(other)).toEqual(['1a']);
+    await write(other, 'c');
+    expect(tools(other)).toEqual(['3c', '1a']);
+  });
+
+  it('a kill while voiding the last row never frees its seq', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    await write(j, 'a');
+    await write(j, 'b');
+    seen.crash.cut = '';
+    fail.voidWrite = 'crash'; // an in-place void stops here, after the cut
+    await j.voidEntry(2);
+    const atKill = seen.crash.cut || (await lines()).join('\n');
+    await writeFile(join(vault, HISTORY_DIR, 'manifest.jsonl'), atKill, 'utf8');
+    const reopened = await Journal.open(vault, BIG);
+    await write(reopened, 'c');
+    expect(tools(reopened)).toEqual(['3c', '1a']);
+  });
+
+  it('removes the pre-image only the voided row used, and keeps a shared one', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    const blob = (s: string) => join(vault, HISTORY_DIR, 'blobs', contentHash(s));
+    await write(j, 'a'); // pre-image 'v1'
+    await journalWrite({ journal: j }, 'b', 'b.md', 'only b', 'x');
+    await write(j, 'c'); // 'v1' again
+    const bytes = j.storedBytes;
+    await j.voidEntry(2);
+    await j.voidEntry(3);
+    await expect(readFile(blob('only b'), 'utf8')).rejects.toThrow(/ENOENT/);
+    expect(await readFile(blob('v1'), 'utf8')).toBe('v1');
+    expect(j.storedBytes).toBe(bytes - 'only b'.length);
+    expect((await Journal.open(vault, BIG)).storedBytes).toBe(bytes - 'only b'.length);
+    expect(j.list().writes.map((w) => [w.seq, w.undoable])).toEqual([[1, true]]);
+  });
+
+  it('logs at debug, and the row stays void, when an unused pre-image cannot be removed', async () => {
+    const debug: string[] = [];
+    const j = await Journal.open(vault, BIG, { log: { ...log, debug: (m) => void debug.push(m) } });
+    await journalWrite({ journal: j }, 'b', 'b.md', 'only b', 'x');
+    const blob = join(vault, HISTORY_DIR, 'blobs', contentHash('only b'));
+    const bytes = j.storedBytes;
+    await rm(blob);
+    await mkdir(join(blob, 'held'), { recursive: true }); // rm without recursive can't remove it
+    await j.voidEntry(1);
+    expect(debug).toEqual(['journal: could not remove an unused pre-image']);
+    expect(tools(j)).toEqual([]);
+    expect(j.storedBytes).toBe(bytes);
+    expect(warnings).toEqual([]);
+  });
+
+  it('logs a warning when voiding fails, and leaves the row', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    await write(j, 'w1');
+    const before = await lines();
+    fail.manifestRename = true;
+    await j.voidEntry(1);
+    expect(fail.manifestRename).toBe(false);
+    expect(await lines()).toEqual(before);
+    expect(warnings).toEqual(['journal: could not void the row of a write that was not made']);
+    expect(tools(j)).toEqual(['1w1']);
+    expect(await readFile(join(vault, HISTORY_DIR, 'blobs', contentHash('v1')), 'utf8')).toBe('v1');
   });
 });
