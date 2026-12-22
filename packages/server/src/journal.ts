@@ -982,7 +982,8 @@ export class Journal {
    * never landed: the re-check before the rename found the note changed
    * (SHA-670). The manifest is rewritten atomically, as compaction does, even
    * for the last row: cutting that row first would free its seq if the
-   * process stopped before the void row was written. Never throws: if
+   * process stopped before the void row was written. Pre-images only that
+   * row used are then removed. Never throws: if
    * voiding fails it logs a warning and the row stays, which reads like a
    * crash between the journal commit and the write (WRITE-SAFETY §9).
    */
@@ -997,17 +998,13 @@ export class Journal {
           const row = this.entries[i];
           if (row === undefined || isVoid(row)) return;
           const next = this.entries.slice();
-          next[i] = voidRow(seq, row.ts);
+          // Keep the session fields: a session undo finds its rows, and
+          // whether compaction dropped its first one, by them.
+          const { session, client, sessionStart } = row;
+          next[i] = { ...voidRow(seq, row.ts), session, client, sessionStart };
           this.rewriteManifest(next);
           this.entries = next;
-          // Eviction reaches a pre-image only through a row: remove one no row uses now.
-          const used = new Set(next.flatMap((e) => e.files.map((f) => f.preHash)));
-          for (const { preHash: hash } of row.files) {
-            if (hash === null || used.has(hash) || !this.blobSizes.has(hash)) continue;
-            await rm(join(this.blobDir, hash), { force: true });
-            this.totalBytes -= this.blobSizes.get(hash) ?? 0;
-            this.blobSizes.delete(hash);
-          }
+          await this.dropOrphanBlobs(row);
         }),
       );
     } catch (err) {
@@ -1016,6 +1013,33 @@ export class Journal {
         seq,
         error: String(err),
       });
+    }
+  }
+
+  /**
+   * Called with the lock held, after `row` left the manifest. Remove the
+   * pre-images only `row` used: no row can restore them, and they would count
+   * against the byte cap until the history is cleared. Safe for the same
+   * reason eviction is: a commit that reuses one of these blobs checks it on
+   * disk under the lock and stores it again.
+   */
+  private async dropOrphanBlobs(row: JournalEntry): Promise<void> {
+    const used = new Set<string>();
+    for (const e of this.entries) {
+      for (const f of e.files) if (f.preHash !== null) used.add(f.preHash);
+    }
+    for (const f of row.files) {
+      const hash = f.preHash;
+      if (hash === null || used.has(hash) || !this.blobSizes.has(hash)) continue;
+      try {
+        await rm(join(this.blobDir, hash), { force: true });
+      } catch (err) {
+        // The row is already void. A blob left behind only takes space.
+        this.log?.debug('journal: could not remove an unused pre-image', { error: String(err) });
+        continue;
+      }
+      this.totalBytes -= this.blobSizes.get(hash) ?? 0;
+      this.blobSizes.delete(hash);
     }
   }
 }

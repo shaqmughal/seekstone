@@ -1,4 +1,14 @@
-import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 import { classify, walkVault } from '@seekstone/core/walk';
@@ -326,6 +336,135 @@ describe('atomicWrite expect: re-check before the rename (SHA-670)', () => {
     expect(await readdir(sub)).toEqual(actual === null ? [] : ['note.md']);
     if (actual !== null) expect(contentHash(await readFile(p, 'utf8'))).toBe(actual);
   });
+
+  /** A rename that fails once with EPERM (a Windows lock), then renames for real. */
+  function lockedOnce() {
+    const state = { calls: 0 };
+    const renameFn = async (from: string, to: string) => {
+      state.calls++;
+      if (state.calls === 1) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+      await rename(from, to);
+    };
+    return { state, renameFn };
+  }
+
+  it('re-checks before a Windows rename retry, so a save made during the lock is kept', async () => {
+    const sub = await mkdtemp(join(dir, 'retry-conflict-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    const { state, renameFn } = lockedOnce();
+    // The outside save finishes while the rename waits out the lock.
+    const sleep = () => writeFile(p, 'saved outside', 'utf8');
+    const err = await atomicWrite(p, 'new', {
+      expect: 'old',
+      renameFn,
+      renameRetry: { platform: 'win32', sleep },
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(WriteConflictError);
+    expect(err).toMatchObject({ path: p, actualHash: contentHash('saved outside') });
+    expect(state.calls).toBe(1);
+    expect(await readFile(p, 'utf8')).toBe('saved outside');
+    expect(await readdir(sub)).toEqual(['note.md']);
+  });
+
+  it('keeps retrying when the re-check itself finds the note locked', async () => {
+    const sub = await mkdtemp(join(dir, 'retry-read-locked-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    const { state, renameFn } = lockedOnce();
+    // The program holding the note also blocks reads through the first wait
+    // (chmod 000), then lets go during the second. On Windows chmod 000 only
+    // sets read-only: the read succeeds and the rename over it fails instead,
+    // so there is one more rename attempt.
+    let waits = 0;
+    const sleep = () => chmod(p, ++waits === 1 ? 0o000 : 0o644);
+    await atomicWrite(p, 'new', {
+      expect: 'old',
+      renameFn,
+      renameRetry: { platform: 'win32', sleep },
+    });
+    expect(state.calls).toBe(process.platform === 'win32' ? 3 : 2);
+    expect(await readFile(p, 'utf8')).toBe('new');
+    expect(await readdir(sub)).toEqual(['note.md']);
+  });
+
+  it('never renames after a re-check that could not read the note', async () => {
+    const sub = await mkdtemp(join(dir, 'retry-unread-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    const { state, renameFn } = lockedOnce();
+    // The program holding the note saves it and keeps reads blocked through
+    // the next retry (chmod 000; on Windows the read succeeds and sees the
+    // save at once), then lets go.
+    let waits = 0;
+    const sleep = async () => {
+      waits++;
+      if (waits === 1) {
+        await writeFile(p, 'saved outside', 'utf8');
+        await chmod(p, 0o000);
+      } else await chmod(p, 0o644);
+    };
+    await expect(
+      atomicWrite(p, 'new', { expect: 'old', renameFn, renameRetry: { platform: 'win32', sleep } }),
+    ).rejects.toBeInstanceOf(WriteConflictError);
+    await chmod(p, 0o644);
+    expect(state.calls).toBe(1);
+    expect(await readFile(p, 'utf8')).toBe('saved outside');
+    expect(await readdir(sub)).toEqual(['note.md']);
+  });
+
+  it('waits when the first re-check finds the note locked, then renames after a match', async () => {
+    const sub = await mkdtemp(join(dir, 'first-check-locked-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    await chmod(p, 0o000);
+    let renames = 0;
+    const renameFn = async (from: string, to: string) => {
+      renames++;
+      await rename(from, to);
+    };
+    const sleep = () => chmod(p, 0o644);
+    await atomicWrite(p, 'new', {
+      expect: 'old',
+      renameFn,
+      renameRetry: { platform: 'win32', sleep },
+    });
+    // On Windows chmod 000 is read-only, which blocks the rename, not the read.
+    expect(renames).toBe(process.platform === 'win32' ? 2 : 1);
+    expect(await readFile(p, 'utf8')).toBe('new');
+  });
+
+  it('stops retrying when the re-check fails for a reason other than a lock', async () => {
+    const sub = await mkdtemp(join(dir, 'retry-read-error-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    const { state, renameFn } = lockedOnce();
+    // While the rename waits, the note becomes a folder: reading it fails with EISDIR.
+    const sleep = async () => {
+      await rm(p);
+      await mkdir(p);
+    };
+    await expect(
+      atomicWrite(p, 'new', { expect: 'old', renameFn, renameRetry: { platform: 'win32', sleep } }),
+    ).rejects.toMatchObject({ code: 'EISDIR' });
+    expect(state.calls).toBe(1);
+    expect(await readdir(sub)).toEqual(['note.md']);
+  });
+
+  it('still retries and renames on Windows when nothing changed during the lock', async () => {
+    const sub = await mkdtemp(join(dir, 'retry-clean-'));
+    const p = join(sub, 'note.md');
+    await writeFile(p, 'old', 'utf8');
+    const { state, renameFn } = lockedOnce();
+    await atomicWrite(p, 'new', {
+      expect: 'old',
+      renameFn,
+      renameRetry: { platform: 'win32', sleep: async () => {} },
+    });
+    expect(state.calls).toBe(2);
+    expect(await readFile(p, 'utf8')).toBe('new');
+    expect(await readdir(sub)).toEqual(['note.md']);
+  });
 });
 
 describe('renameWithRetry (SHA-531)', () => {
@@ -387,6 +526,48 @@ describe('renameWithRetry (SHA-531)', () => {
       'ENOENT',
     );
     expect(calls).toHaveLength(1);
+  });
+
+  it('runs check before every rename attempt, the first included', async () => {
+    slept.length = 0;
+    const order: string[] = [];
+    const renameFn = async () => {
+      order.push('rename');
+      if (order.filter((o) => o === 'rename').length <= 2) throw locked('EBUSY');
+    };
+    const check = () => {
+      order.push('check');
+    };
+    await renameWithRetry('a', 'b', { platform: 'win32', renameFn, sleep, check });
+    expect(order).toEqual(['check', 'rename', 'check', 'rename', 'check', 'rename']);
+  });
+
+  it('waits out a lock code from check, and renames only after a check that passes', async () => {
+    slept.length = 0;
+    const order: string[] = [];
+    const renameFn = async () => {
+      order.push('rename');
+    };
+    const check = () => {
+      order.push('check');
+      if (order.length <= 2) throw locked('EBUSY');
+    };
+    await renameWithRetry('a', 'b', { platform: 'win32', renameFn, sleep, check });
+    expect(order).toEqual(['check', 'check', 'check', 'rename']);
+    expect(slept).toEqual([10, 20]);
+  });
+
+  it('stops when check throws anything else, and never renames', async () => {
+    slept.length = 0;
+    const { calls, renameFn } = flaky(Number.POSITIVE_INFINITY);
+    const check = () => {
+      throw new Error('changed');
+    };
+    await expect(
+      renameWithRetry('a', 'b', { platform: 'win32', renameFn, sleep, check }),
+    ).rejects.toThrow('changed');
+    expect(calls).toHaveLength(0);
+    expect(slept).toEqual([]);
   });
 
   it('never retries off Windows', async () => {
