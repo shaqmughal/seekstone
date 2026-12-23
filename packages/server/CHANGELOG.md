@@ -1,5 +1,16 @@
 # seekstone
 
+## 0.30.0
+
+### Minor Changes
+
+- 2565994: `append_note` checks the note again right before it replaces it. If the note on disk differs from what Seekstone read when that check runs, because another app saved or deleted it, the note is kept, nothing is written, and the call fails with `hash_conflict` (`stage: "write"`). A change that was undone before the check isn't detected. A save that lands between the check and the replace is still overwritten.
+
+### Patch Changes
+
+- 34b6774: `context_pack`, `rename_heading` and `resolve_note` are faster on large vaults: they reuse the link lookup maps until the index changes instead of rebuilding them for every link.
+- 14ba157: `append_note` checks the note again before each rename retry on Windows, so an outside save made while the note was locked is kept. If the lock also blocks that check, it waits and reads again instead of replacing the note unchecked.
+
 ## 0.29.0
 
 ### Minor Changes

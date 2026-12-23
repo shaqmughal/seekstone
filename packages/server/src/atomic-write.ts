@@ -12,6 +12,8 @@ export interface AtomicWriteDeps {
   dirSync?: DirSyncDeps;
   /** Runs after the temp file is closed, before the re-check: an outside edit lands here. */
   beforeRename?: () => Promise<unknown>;
+  /** Platform and backoff for the rename retry, so tests can act as Windows. */
+  renameRetry?: Pick<RenameRetryDeps, 'platform' | 'sleep'>;
 }
 
 export interface AtomicWriteOptions extends AtomicWriteDeps {
@@ -52,13 +54,14 @@ export class WriteConflictError extends Error {
  *
  * With `expect`, the destination is read again right before the rename
  * (SHA-670), so an outside save that landed since the caller read it is
- * kept and `WriteConflictError` is thrown. The read and the compare are
- * still a window: a save inside it is overwritten.
+ * kept and `WriteConflictError` is thrown. On Windows the check runs again
+ * before each rename retry. The read and the compare are still a window: a
+ * save inside it is overwritten.
  */
 export async function atomicWrite(
   absPath: string,
   content: string,
-  { openFn = open, renameFn, dirSync, beforeRename, expect }: AtomicWriteOptions = {},
+  { openFn = open, renameFn, dirSync, beforeRename, renameRetry, expect }: AtomicWriteOptions = {},
 ): Promise<void> {
   const tmpPath = tempPathFor(absPath);
   // A failed open created nothing, so it has nothing to clean up.
@@ -71,8 +74,11 @@ export async function atomicWrite(
       await fh.close();
     }
     await beforeRename?.();
-    if (expect !== undefined) recheck(absPath, expect);
-    await renameWithRetry(tmpPath, absPath, { renameFn });
+    // Check before every rename attempt, Windows retries included: the rename
+    // is retried because another writer has the note open, so that writer's
+    // save can finish while we wait. A read that hits the same lock waits too.
+    const check = expect === undefined ? undefined : () => recheck(absPath, expect);
+    await renameWithRetry(tmpPath, absPath, { ...renameRetry, renameFn, check });
   } catch (err) {
     // Don't leave the temp file in the vault when the write finally fails.
     await rm(tmpPath, { force: true }).catch(() => {});
@@ -155,6 +161,12 @@ export interface RenameRetryDeps {
   platform?: NodeJS.Platform;
   renameFn?: (from: string, to: string) => Promise<void>;
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Runs right before every rename attempt, the first included. Its error is
+   * handled like the rename's: a Windows lock code waits and tries again
+   * (no rename without a check that passed), anything else throws.
+   */
+  check?: () => void;
 }
 
 /**
@@ -170,10 +182,12 @@ export async function renameWithRetry(
     platform = process.platform,
     renameFn = rename,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    check,
   }: RenameRetryDeps = {},
 ): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
+      check?.();
       await renameFn(from, to);
       return;
     } catch (err) {
