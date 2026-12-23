@@ -94,7 +94,8 @@ describe('checkDocs', () => {
     const text = doc('# Title', '```mermaid', ...body, '```');
     const { errors } = await checkDocs([{ path: 'docs/x.md', text }]);
     expect(errors).toHaveLength(1);
-    expect(errors[0]).toMatch(/^docs\/x\.md:2: .*(Lexical|Parse) error/);
+    // mermaid 13's wording: the line and column inside the diagram, then the cause.
+    expect(errors[0]).toMatch(/^docs\/x\.md:2: Error at line 2, column \d+: \S/);
   });
 
   it('fails an unclosed block', async () => {
