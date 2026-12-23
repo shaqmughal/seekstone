@@ -421,41 +421,50 @@ export class Journal {
       now.size === known
     )
       return false;
-    const fh = await open(this.manifestPath, 'r');
     let buf: Buffer;
     let start: number;
     try {
-      const st = await fh.stat();
-      const stIno = Number.isSafeInteger(st.ino) ? st.ino : (await fh.stat({ bigint: true })).ino;
-      const read = async (from: number): Promise<Buffer> => {
-        const b = Buffer.alloc(st.size - from);
-        return b.subarray(0, (await fh.read(b, 0, b.length, from)).bytesRead);
-      };
-      let replaced = stIno !== this.manifestIno || st.size < this.manifestOffset;
-      start = replaced ? 0 : this.manifestOffset - this.lastLine.length;
-      buf = await read(start);
-      if (!replaced) {
-        // Our last line must still be there, or the rows after it were rolled
-        // back and rewritten: read from the start, or we'd read mid-row.
-        const n = this.lastLine.length;
-        if (buf.subarray(0, n).equals(this.lastLine)) {
-          buf = buf.subarray(n);
-          start += n;
-        } else {
-          replaced = true;
-          start = 0;
-          buf = await read(0);
+      const fh = await open(this.manifestPath, 'r');
+      try {
+        const st = await fh.stat();
+        const stIno = Number.isSafeInteger(st.ino) ? st.ino : (await fh.stat({ bigint: true })).ino;
+        const read = async (from: number): Promise<Buffer> => {
+          const b = Buffer.alloc(st.size - from);
+          return b.subarray(0, (await fh.read(b, 0, b.length, from)).bytesRead);
+        };
+        let replaced = stIno !== this.manifestIno || st.size < this.manifestOffset;
+        start = replaced ? 0 : this.manifestOffset - this.lastLine.length;
+        buf = await read(start);
+        if (!replaced) {
+          // Our last line must still be there, or the rows after it were rolled
+          // back and rewritten: read from the start, or we'd read mid-row.
+          const n = this.lastLine.length;
+          if (buf.subarray(0, n).equals(this.lastLine)) {
+            buf = buf.subarray(n);
+            start += n;
+          } else {
+            replaced = true;
+            start = 0;
+            buf = await read(0);
+          }
         }
+        if (replaced) {
+          this.entries = [];
+          this.manifestIno = stIno;
+          this.lastLine = Buffer.alloc(0);
+        }
+        // The change time of what we read: a later append or compaction changes it.
+        this.manifestCtime = st.ctimeMs;
+      } finally {
+        await fh.close();
       }
-      if (replaced) {
-        this.entries = [];
-        this.manifestIno = stIno;
-        this.lastLine = Buffer.alloc(0);
-      }
-      // The change time of what we read: a later append or compaction changes it.
-      this.manifestCtime = st.ctimeMs;
-    } finally {
-      await fh.close();
+    } catch (err) {
+      // A read that failed part way may have recorded a replaced manifest's
+      // identity without its rows. Forget it: the next load reads from the
+      // start instead of trusting the fast path.
+      this.manifestIno = -1;
+      this.manifestCtime = -1;
+      throw err;
     }
     const end = buf.lastIndexOf(0x0a) + 1;
     if (end > 0) {

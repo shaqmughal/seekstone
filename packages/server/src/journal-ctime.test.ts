@@ -14,7 +14,13 @@ const isManifest = (p: unknown) => String(p).endsWith('manifest.jsonl');
 const calls = vi.hoisted(() => ({ stats: 0, opens: 0 }));
 // When set, the first path stat of the manifest after an append's handle is
 // closed throws, as an I/O error would.
-const fail = vi.hoisted(() => ({ statAfterAppend: false, armed: false, fds: new Set<number>() }));
+const fail = vi.hoisted(() => ({
+  statAfterAppend: false,
+  armed: false,
+  fds: new Set<number>(),
+  /** The next read handle of the manifest closes, then rejects, as an I/O error would. */
+  closeRead: false,
+}));
 const reused = <T extends { ino: number | bigint }>(st: T): T =>
   Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
     ino: typeof st.ino === 'bigint' ? BigInt(REUSED_INO) : REUSED_INO,
@@ -54,6 +60,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     const fh = await fsp.open(...args);
     if (!isManifest(args[0])) return fh;
     calls.opens++;
+    const close = fh.close.bind(fh);
+    fh.close = (async () => {
+      await close();
+      if (!fail.closeRead) return;
+      fail.closeRead = false;
+      throw Object.assign(new Error('EIO: i/o error, close'), { code: 'EIO' });
+    }) as typeof fh.close;
     const stat = fh.stat.bind(fh);
     fh.stat = (async (opts?: { bigint?: boolean }) =>
       reused(await stat(opts as never))) as typeof fh.stat;
@@ -67,7 +80,7 @@ beforeEach(async () => {
   vault = await mkdtemp(join(tmpdir(), 'seekstone-journal-ctime-'));
 });
 afterEach(async () => {
-  fail.statAfterAppend = fail.armed = false;
+  fail.statAfterAppend = fail.armed = fail.closeRead = false;
   await rm(vault, { recursive: true, force: true });
 });
 
@@ -87,6 +100,31 @@ describe('Journal: another process compacts the manifest onto a reused inode', (
     expect(await a.refresh()).toBe(true);
     expect(a.list().writes.map((w) => w.seq)).toEqual([4, 3, 2]);
     expect(await a.refresh()).toBe(false);
+  });
+
+  it('rereads from the start after a refresh of a replaced manifest fails', async () => {
+    const a = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 1e6 });
+    for (const n of [1, 2, 3])
+      await journalWrite({ journal: a }, `w${n}`, `n${n}.md`, `p${n}`, 'x');
+    await new Promise((r) => setTimeout(r, 25));
+    const b = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 3 });
+    await journalWrite({ journal: b }, 'w4', 'n4.md', 'p4', 'x');
+    // a sees the compaction, reads it, and closing the file fails.
+    fail.closeRead = true;
+    await expect(a.refresh()).rejects.toThrow('EIO');
+    // Nothing half-read may be trusted: the next refresh reads it all, and
+    // a's next commit takes the seq after b's.
+    expect(await a.refresh()).toBe(true);
+    expect(a.list().writes.map((w) => w.seq)).toEqual([4, 3, 2]);
+    const entry = await journalWrite({ journal: a }, 'w5', 'n5.md', 'p5', 'x');
+    expect(entry?.seq).toBe(5);
+    const c = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 1e6 });
+    expect(c.list().writes.map((w) => [w.seq, w.tool])).toEqual([
+      [5, 'w5'],
+      [4, 'w4'],
+      [3, 'w3'],
+      [2, 'w2'],
+    ]);
   });
 
   it('stats the manifest once and does not open it when nothing changed', async () => {
