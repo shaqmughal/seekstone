@@ -146,6 +146,16 @@ describe('Journal: another process compacts the manifest onto a reused inode', (
     expect(calls).toEqual({ stats: 1, opens: 0 });
   });
 
+  it('stats the manifest once after compacting it itself', async () => {
+    // maxEntries 2: the third and fourth commits rewrite the manifest.
+    const a = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 2 });
+    for (const n of [1, 2, 3, 4])
+      await journalWrite({ journal: a }, `w${n}`, `n${n}.md`, `p${n}`, 'x');
+    calls.stats = calls.opens = 0;
+    expect(await a.refresh()).toBe(false);
+    expect(calls).toEqual({ stats: 1, opens: 0 });
+  });
+
   it('keeps a durable append when the stat after it fails, and rereads next time', async () => {
     const a = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 1e6 });
     await journalWrite({ journal: a }, 'w1', 'n1.md', 'p1', 'x');

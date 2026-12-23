@@ -272,7 +272,10 @@ export class Journal {
    * reused by a later compaction, so the change time is compared too
    * (SHA-688). It comes from the number stat `load` already does: no BigInt
    * work on every commit, and as `ctimeMs` it still resolves well under a
-   * microsecond, finer than file system clocks. -1 means "reread".
+   * microsecond. A file system with a coarse clock (ext4 before Linux 6.13
+   * ticks every 1 to 10 ms) can give two compactions the same change time,
+   * so this narrows the window rather than closing it; commits still check
+   * the last line under the lock. -1 means "reread".
    */
   private manifestIno: number | bigint = -1;
   private manifestCtime = -1;
