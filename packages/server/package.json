@@ -62,7 +62,7 @@
     "bench": "vitest bench --run"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "chokidar": "^6.0.0",
     "fast-glob": "^3.3.2",
     "minisearch": "^7.1.1",
