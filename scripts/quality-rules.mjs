@@ -197,6 +197,16 @@ const SIZE_EXEMPT = [
   /^\.changeset\//,
 ];
 
+/**
+ * Paths under a `node_modules` folder (or a `node_modules` symlink) the PR adds
+ * or changes (SHA-788). Removing one is the fix, so it passes.
+ */
+export function committedNodeModules(files) {
+  return files
+    .filter((f) => f.status !== 'removed' && f.filename.split('/').includes('node_modules'))
+    .map((f) => f.filename);
+}
+
 /** Changed lines that count toward the factory size limit. */
 export function changedLines(files) {
   return files
@@ -222,6 +232,13 @@ export function evaluate(files, labels) {
   const weakened = weakenedTests(files);
   const approved = labels.includes('tests-weakened:approved');
   const failures = [];
+  const deps = committedNodeModules(files);
+  if (deps.length > 0) {
+    failures.push(
+      'node_modules committed. Remove it from the index (git rm --cached):',
+      ...deps.map((p) => `  - ${p}`),
+    );
+  }
   if (weakened.length > 0 && !approved) {
     failures.push(
       'Tests weakened. A maintainer can add the `tests-weakened:approved` label to accept it:',

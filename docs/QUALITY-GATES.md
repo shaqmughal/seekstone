@@ -12,7 +12,7 @@ The `main protection (SHA-516)` ruleset blocks a merge until these pass, on a br
 | `changeset check` | `ci.yml` | A PR touching `packages/server/src/` or `package.json` has a changeset, every changeset names only `seekstone`, and `changeset version` dry-runs cleanly. |
 | `Analyze (javascript-typescript)` | `codeql.yml` | CodeQL static analysis. |
 | `CodSpeed Performance Analysis` | `codspeed.yml` | No speed regression on the server's hot paths (see [Speed](#speed)). |
-| `quality rules` | `quality.yml` | No weakened tests; for `factory` PRs, the scope lock and size limit (see [Quality rules](#quality-rules)). |
+| `quality rules` | `quality.yml` | No weakened tests and no committed `node_modules`; for `factory` PRs, the scope lock and size limit (see [Quality rules](#quality-rules)). |
 | `flaky check (ubuntu-latest)`, `(macos-latest)`, `(windows-latest)` | `quality.yml` | Every test file the PR adds or changes passes 10 runs in a row on each OS. |
 | `failing test first` | `quality.yml` | Runs only on PRs labelled both `factory` and `bug`; otherwise it is skipped, which counts as passing. |
 | `review gate` | `review-gate.yml` | CodeRabbit has approved the code that would merge (see [The review gate](#the-review-gate)). |
@@ -104,6 +104,7 @@ The queue only acts on PRs where a maintainer turned on auto-merge.
 On every PR:
 
 - **No weakened tests.** The check fails when a PR deletes a test file, has fewer `it`/`test` declarations in a file than before, or adds `.skip`, `.only`, `.todo`, `.skipIf` or an `x`-prefixed test. Moving a test inside a file is fine. When the weakening is intended, for example a test for a removed feature, a maintainer adds the `tests-weakened:approved` label.
+- **No committed `node_modules`.** The check fails when a PR adds or changes a path under a `node_modules` folder, or a `node_modules` symlink (SHA-788). Removing one passes. `.gitignore` lists `node_modules` without a trailing slash so a symlinked one is ignored too.
 - **Flaky check.** Each test file the PR adds or changes runs 10 times on Linux, macOS and Windows. Run the same loop locally with `node scripts/run-test-files.mjs --times 10 '["path/to/x.test.ts"]'`.
 
 On PRs labelled `factory`:

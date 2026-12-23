@@ -3,6 +3,7 @@ import {
   byRoot,
   changedLines,
   changedTestFiles,
+  committedNodeModules,
   evaluate,
   isTestSupport,
   scopeViolations,
@@ -331,5 +332,28 @@ describe('sourceToRevert', () => {
       added: ['src/new.ts'],
       renamed: [{ from: 'src/old-b.ts', to: 'src/b.ts' }],
     });
+  });
+});
+
+describe('committed node_modules (SHA-788)', () => {
+  const add = (filename: string) => ({ filename, status: 'added', additions: 1, deletions: 0 });
+  it('flags an added node_modules symlink or file at any depth', () => {
+    const files = [add('packages/server/node_modules'), add('node_modules/x/index.js')];
+    expect(committedNodeModules(files)).toEqual([
+      'packages/server/node_modules',
+      'node_modules/x/index.js',
+    ]);
+    const r = evaluate(files, []);
+    expect(r.ok).toBe(false);
+    expect(r.failures[0]).toMatch(/node_modules/);
+  });
+
+  it('allows removing one, and a path that only mentions it', () => {
+    const files = [
+      { filename: 'packages/core/node_modules', status: 'removed', additions: 0, deletions: 1 },
+      add('docs/node_modules-notes.md'),
+    ];
+    expect(committedNodeModules(files)).toEqual([]);
+    expect(evaluate(files, []).ok).toBe(true);
   });
 });
