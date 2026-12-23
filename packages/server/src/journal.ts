@@ -227,6 +227,20 @@ function appendDurable(dest: string, data: Buffer): void {
 }
 
 /**
+ * The file's change time, or -1 ("reread") if it can't be read. Called after
+ * an append whose handle is closed (a file system may update it on close).
+ * Never throws: the append is durable, and a failed cache read must not
+ * turn it into a failed commit.
+ */
+function ctimeAfterAppend(dest: string): number {
+  try {
+    return statSync(dest).ctimeMs;
+  } catch {
+    return -1;
+  }
+}
+
+/**
  * One tool call's worth of journaling. `add` stores each file's pre-image;
  * `commit` appends the manifest line. Tools call both BEFORE the first vault
  * byte changes. Multi-file tools (move_note, rename_heading) add every
@@ -252,9 +266,19 @@ export class Journal {
   private nextSeq = 1;
   /** Set once this instance has committed a row, which carries `sessionStart`. */
   private started = false;
-  /** Identity and length of the manifest as last read; a new inode means it was compacted. */
-  /** The manifest's inode, exact (see `exactIno`). */
+  /**
+   * Identity and length of the manifest as last read; a new inode means it
+   * was compacted. The inode is exact (see `exactIno`). A freed inode can be
+   * reused by a later compaction, so the change time is compared too
+   * (SHA-688). It comes from the number stat `load` already does: no BigInt
+   * work on every commit, and as `ctimeMs` it still resolves well under a
+   * microsecond. A file system with a coarse clock (ext4 before Linux 6.13
+   * ticks every 1 to 10 ms) can give two compactions the same change time,
+   * so this narrows the window rather than closing it; commits still check
+   * the last line under the lock. -1 means "reread".
+   */
   private manifestIno: number | bigint = -1;
+  private manifestCtime = -1;
   private manifestOffset = 0;
   /** Bytes after the last newline: an append in flight, or torn by a crash. */
   private tailBytes = 0;
@@ -393,40 +417,57 @@ export class Journal {
       now.ino,
       () => statSync(this.manifestPath, { throwIfNoEntry: false, bigint: true })?.ino,
     );
-    if (!reread && ino === this.manifestIno && now.size === known) return false;
-    const fh = await open(this.manifestPath, 'r');
+    if (
+      !reread &&
+      ino === this.manifestIno &&
+      now.ctimeMs === this.manifestCtime &&
+      now.size === known
+    )
+      return false;
     let buf: Buffer;
     let start: number;
     try {
-      const st = await fh.stat();
-      const stIno = Number.isSafeInteger(st.ino) ? st.ino : (await fh.stat({ bigint: true })).ino;
-      const read = async (from: number): Promise<Buffer> => {
-        const b = Buffer.alloc(st.size - from);
-        return b.subarray(0, (await fh.read(b, 0, b.length, from)).bytesRead);
-      };
-      let replaced = stIno !== this.manifestIno || st.size < this.manifestOffset;
-      start = replaced ? 0 : this.manifestOffset - this.lastLine.length;
-      buf = await read(start);
-      if (!replaced) {
-        // Our last line must still be there, or the rows after it were rolled
-        // back and rewritten: read from the start, or we'd read mid-row.
-        const n = this.lastLine.length;
-        if (buf.subarray(0, n).equals(this.lastLine)) {
-          buf = buf.subarray(n);
-          start += n;
-        } else {
-          replaced = true;
-          start = 0;
-          buf = await read(0);
+      const fh = await open(this.manifestPath, 'r');
+      try {
+        const st = await fh.stat();
+        const stIno = Number.isSafeInteger(st.ino) ? st.ino : (await fh.stat({ bigint: true })).ino;
+        const read = async (from: number): Promise<Buffer> => {
+          const b = Buffer.alloc(st.size - from);
+          return b.subarray(0, (await fh.read(b, 0, b.length, from)).bytesRead);
+        };
+        let replaced = stIno !== this.manifestIno || st.size < this.manifestOffset;
+        start = replaced ? 0 : this.manifestOffset - this.lastLine.length;
+        buf = await read(start);
+        if (!replaced) {
+          // Our last line must still be there, or the rows after it were rolled
+          // back and rewritten: read from the start, or we'd read mid-row.
+          const n = this.lastLine.length;
+          if (buf.subarray(0, n).equals(this.lastLine)) {
+            buf = buf.subarray(n);
+            start += n;
+          } else {
+            replaced = true;
+            start = 0;
+            buf = await read(0);
+          }
         }
+        if (replaced) {
+          this.entries = [];
+          this.manifestIno = stIno;
+          this.lastLine = Buffer.alloc(0);
+        }
+        // The change time of what we read: a later append or compaction changes it.
+        this.manifestCtime = st.ctimeMs;
+      } finally {
+        await fh.close();
       }
-      if (replaced) {
-        this.entries = [];
-        this.manifestIno = stIno;
-        this.lastLine = Buffer.alloc(0);
-      }
-    } finally {
-      await fh.close();
+    } catch (err) {
+      // A read that failed part way may have recorded a replaced manifest's
+      // identity without its rows. Forget it: the next load reads from the
+      // start instead of trusting the fast path.
+      this.manifestIno = -1;
+      this.manifestCtime = -1;
+      throw err;
     }
     const end = buf.lastIndexOf(0x0a) + 1;
     if (end > 0) {
@@ -767,6 +808,9 @@ export class Journal {
       this.rollBackAppend(entry);
       throw err;
     }
+    // Our own append changes the change time; keep the next `load` to one stat.
+    // Outside the try: the row is durable, so a failed stat only forces a reread.
+    this.manifestCtime = ctimeAfterAppend(this.manifestPath);
     this.manifestOffset += line.length;
     this.lastLine = line;
     this.nextSeq++;
@@ -972,6 +1016,7 @@ export class Journal {
     writeDurable(this.manifestPath, lines.join(''));
     const st = statSync(this.manifestPath);
     this.manifestIno = exactIno(st.ino, () => statSync(this.manifestPath, { bigint: true }).ino);
+    this.manifestCtime = st.ctimeMs;
     this.manifestOffset = st.size;
     this.tailBytes = 0;
     this.lastLine = Buffer.from(lines.at(-1) ?? '', 'utf8');
