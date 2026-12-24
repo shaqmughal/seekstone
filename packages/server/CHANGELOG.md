@@ -1,5 +1,12 @@
 # seekstone
 
+## 0.30.1
+
+### Patch Changes
+
+- 6e8d8a6: `list_writes` now notices when another Seekstone process compacts the undo journal onto a reused inode with the same size, by also comparing the manifest's change time.
+- 2288d8e: Update `@modelcontextprotocol/sdk` to 1.32.3.
+
 ## 0.30.0
 
 ### Minor Changes
