@@ -53,7 +53,10 @@ import { writeAll } from './write-all.js';
  * Retention is size-capped (`SEEKSTONE_HISTORY_MAX_SIZE`, default 50 MB of
  * blobs) and count-capped (`SEEKSTONE_HISTORY_MAX_ENTRIES`, default 1000).
  * Over the size cap, eviction drops the oldest entries' blobs; the entry stays
- * listed with `undoable: false`. Over the entry cap, the oldest rows are
+ * listed with `undoable: false`. The size check leaves out the pre-images of
+ * the entry being committed, which count from the next commit on, so a write
+ * that fails after its commit costs no older history; the cap can run over
+ * by one entry's pre-images until then. Over the entry cap, the oldest rows are
  * deleted from the manifest along with their blobs, so they stop being listed
  * (WRITE-SAFETY, retention). `SEEKSTONE_HISTORY=0`
  * disables the journal entirely (ctx.journal is undefined; tools skip it).
@@ -991,15 +994,32 @@ export class Journal {
       rewrite = true;
     }
     // Never evict the entry just committed — a write must be undoable at
-    // least until the next one lands, whatever the cap. The byte cap counts
-    // real sizes: over it, every blob is measured on disk first, so a cached
-    // size that's too high can't delete undo history the cap allows. If a
-    // size can't be read, nothing is evicted for size (the entry cap still
-    // applies): keeping history beats deleting it on a guess.
-    const sized = this.totalBytes <= this.config.maxBytes || this.measureBlobs();
+    // least until the next one lands, whatever the cap. Its pre-images don't
+    // count toward the byte cap until the next commit either (SHA-723): the
+    // vault write comes after this, and if it fails, the history it would
+    // have evicted can't be brought back. Each distinct hash is left out
+    // once, even one an older row shares, since evicting that row frees
+    // nothing. So the cap can run over by one entry's pre-images.
+    const own = new Set<string>();
+    for (const f of this.entries.at(-1)?.files ?? []) if (f.preHash !== null) own.add(f.preHash);
+    const ownBytes = (): number => {
+      let n = 0;
+      for (const hash of own) n += this.blobSizes.get(hash) ?? 0;
+      return n;
+    };
+    // The byte cap counts real sizes: over it, every blob is measured on disk
+    // first, so a cached size that's too high can't delete undo history the
+    // cap allows. If a size can't be read, nothing is evicted for size (the
+    // entry cap still applies): keeping history beats deleting it on a guess.
+    let left = ownBytes();
+    const sized = this.totalBytes - left <= this.config.maxBytes || this.measureBlobs();
+    // Measured sizes can differ from cached ones, so sum again. The loop below
+    // never drops the newest entry's blobs (it still references them), so
+    // `left` stays right while it runs.
+    left = ownBytes();
     for (
       let i = 0;
-      sized && this.totalBytes > this.config.maxBytes && i < this.entries.length - 1;
+      sized && this.totalBytes - left > this.config.maxBytes && i < this.entries.length - 1;
       i++
     ) {
       await dropBlobs(this.entries[i] as JournalEntry);

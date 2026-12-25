@@ -168,8 +168,9 @@ describe('Journal: a failed blob scan', () => {
   it('runs again on the next refresh even when the manifest has not changed', async () => {
     const a = await Journal.open(vault, BIG);
     await journalWrite({ journal: a }, 'a', 'a.md', 'shared', 'x'); // seq 1: a caches the blob
-    // Another process with a small cap commits and evicts seq 1's blob.
-    const b = await Journal.open(vault, { maxBytes: 10, maxEntries: 1e6 });
+    // Another process with a small cap commits and evicts seq 1's blob
+    // (6 bytes counted, its own 7 left out, > 5).
+    const b = await Journal.open(vault, { maxBytes: 5, maxEntries: 1e6 });
     await journalWrite({ journal: b }, 'b', 'b.md', 'other12', 'z');
     await expect(readFile(blob('shared'))).rejects.toThrow(/ENOENT/);
 
@@ -323,11 +324,12 @@ describe('Journal: a repair whose commit is rolled back in another process', () 
 
 describe('Journal: byte-cap eviction after damage outside Seekstone, with no repair', () => {
   it('measures every blob, so a shrunken newer blob cannot cost an older entry its undo', async () => {
-    const j = await Journal.open(vault, { maxBytes: 20, maxEntries: 1e6 });
+    const j = await Journal.open(vault, { maxBytes: 17, maxEntries: 1e6 });
     await journalWrite({ journal: j }, 'a', 'a.md', 'f1', 'x'); // seq 1, 2 bytes
     await journalWrite({ journal: j }, 'b', 'b.md', 'sixteen-bytes-xx', 'x'); // seq 2
-    await truncate(blob('sixteen-bytes-xx'), 1); // 18 bytes counted, 3 on disk
-    await journalWrite({ journal: j }, 'c', 'c.md', 'o12', 'x'); // counted 21 > 20
+    await truncate(blob('sixteen-bytes-xx'), 1); // 18 bytes cached, 3 on disk
+    // Counted 18 without seq 3's own 3 bytes > 17
+    await journalWrite({ journal: j }, 'c', 'c.md', 'o12', 'x');
     expect(await readFile(blob('f1'), 'utf8')).toBe('f1');
     expect(j.storedBytes).toBe(6);
     expect(j.isUndoable(j.get(1) as JournalEntry)).toBe(true);
