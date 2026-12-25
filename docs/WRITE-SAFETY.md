@@ -372,9 +372,13 @@ seq }`, before the error is returned, and the result is fsynced. No server
 on a version with this rollback (0.28.0 or later) hands that `seq` out
 again. `list_writes` doesn't show void rows, the default `undo_write` skips
 them, and `undo_write({ seq })` on one reports `nothing_to_undo`. A failed
-write evicts nothing. Void rows count toward `SEEKSTONE_HISTORY_MAX_ENTRIES`
-like any row, as older servers count them, and the next successful write
-applies the caps, so a run of failed writes can leave the manifest over the
+append evicts nothing. A write that fails after its row is committed (a
+re-check conflict or a failed rename, below and §4) is never the cause of
+size eviction: its own pre-images don't count toward the byte cap during its
+commit. That commit can still evict what an earlier write owed, under either
+cap. Void rows count toward `SEEKSTONE_HISTORY_MAX_ENTRIES`
+like any row, as older servers count them, and the next commit that succeeds
+applies the caps, so a run of failed appends can leave the manifest over the
 cap until then, and can then push old entries out. A server older than void
 rows reads one as an undo entry, so its default undo skips it, but its
 `undo_write({ seq })` on that number restores nothing and reports success. A
@@ -398,7 +402,11 @@ the write, unless the outside save matches what the write would have written;
 then it restores. Retention has two caps, and they evict differently. Over
 `SEEKSTONE_HISTORY_MAX_SIZE` (default 50 MB of stored pre-images), the oldest
 entries' pre-images are deleted but their rows stay, listed with
-`undoable: false`; the entry just committed is never evicted this way. The
+`undoable: false`; the entry just committed is never evicted this way. Its
+own pre-images are left out of the count until the next commit (each one
+once, even one an older row shares), so the stored pre-images can run over
+the byte cap by one entry's pre-images until then. A server older than this
+rule still counts them. The
 byte cap counts the pre-images' real sizes: when a write takes the journal
 over it, the server reads every stored pre-image's size from disk before it
 deletes any, so it never deletes undo history while the journal is actually

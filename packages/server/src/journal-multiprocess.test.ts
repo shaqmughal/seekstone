@@ -128,13 +128,14 @@ describe('Journal shared by two processes', () => {
   });
 
   it('re-stores a pre-image the other process evicted between add and commit', async () => {
-    const small = { maxBytes: 10, maxEntries: 1e6 };
+    const small = { maxBytes: 5, maxEntries: 1e6 };
     const a = await Journal.open(vault, small);
     const b = await Journal.open(vault, small);
     await write(b, 'b', 'shared', 'x'); // seq 1, 6 bytes
     const txn = a.begin('a');
     await txn.add('a.md', 'shared', 'y'); // same blob, not committed yet
-    await write(b, 'c', 'other12', 'z'); // 13 > 10 bytes: drops seq 1's blob
+    // 13 bytes, 6 counted without seq 2's own > 5: drops seq 1's blob
+    await write(b, 'c', 'other12', 'z');
     await expect(readFile(blob('shared'))).rejects.toThrow(/ENOENT/);
     expect(a.isUndoable(await txn.commit())).toBe(true);
     expect(await a.preimage(contentHash('shared'))).toBe('shared');
@@ -157,13 +158,14 @@ describe('Journal shared by two processes', () => {
   it('undo_write reports entry_evicted when the other process evicted the pre-image', async () => {
     await writeFile(join(vault, 'Note.md'), 'start\n', 'utf8');
     const built = await buildIndex(vault);
-    const small = { maxBytes: 20, maxEntries: 1e6 };
+    const small = { maxBytes: 5, maxEntries: 1e6 };
     const a = await Journal.open(vault, small);
     const ctxB = { ...built, vaultRoot: vault, policy: PERMISSIVE_POLICY };
     const b = await Journal.open(vault, small);
     await appendNote({ ...ctxB, journal: a }, { path: 'Note.md', content: 'from A' }); // seq 1
     await b.refresh(); // b caches seq 1's blob
-    await write(a, 'big', 'more than twenty bytes!', 'x'); // a evicts seq 1's blob
+    // 6 bytes counted without seq 2's own > 5: a evicts seq 1's blob
+    await write(a, 'big', 'more than twenty bytes!', 'x');
     await expect(undoWrite({ ...ctxB, journal: b }, { seq: 1 })).rejects.toThrow(/entry_evicted/);
     expect(b.list().writes.find((w) => w.seq === 1)?.undoable).toBe(false);
   });
