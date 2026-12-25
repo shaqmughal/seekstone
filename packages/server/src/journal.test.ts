@@ -271,6 +271,66 @@ describe('byte cap leaves out the newest entry (SHA-723)', () => {
     expect(undoable(j)).toEqual({ 1: false, 2: false, 3: true });
     expect(j.storedBytes).toBe(5);
   });
+
+  // Main's rule, as a model: count every stored pre-image, the newest entry's
+  // too. When every write succeeds, leaving out the newest entry's bytes only
+  // delays eviction by one commit: every entry the old rule keeps undoable
+  // stays undoable, whatever the mix of sizes, shared pre-images and
+  // multi-file entries.
+  it.each([1, 2, 3, 4])(
+    'when no write fails, keeps every entry the old rule keeps (seed %i)',
+    async (seed) => {
+      const cap = 25;
+      const j = await Journal.open(vault, { maxBytes: cap, maxEntries: 1e6 });
+      let s = seed;
+      const rand = (n: number) => {
+        s = (s * 1103515245 + 12345) % 2147483648;
+        return (s >>> 16) % n;
+      };
+      const stored = new Set<string>();
+      const rows: { seq: number; pres: string[] }[] = [];
+      const total = () => [...stored].reduce((n, p) => n + p.length, 0);
+      const evictOld = () => {
+        const refs = new Map<string, number>();
+        for (const r of rows) for (const p of r.pres) refs.set(p, (refs.get(p) ?? 0) + 1);
+        for (let i = 0; total() > cap && i < rows.length - 1; i++) {
+          for (const p of rows[i]?.pres ?? []) {
+            const n = (refs.get(p) ?? 1) - 1;
+            refs.set(p, n);
+            if (n === 0) stored.delete(p);
+          }
+        }
+      };
+      let evicted = false;
+      let deferred = false;
+      for (let step = 0; step < 30; step++) {
+        const pres = Array.from({ length: rand(4) === 0 ? 2 : 1 }, () =>
+          'abcde'.charAt(rand(5)).repeat([3, 5, 8, 13][rand(4)] ?? 3),
+        );
+        const txn = j.begin('t');
+        for (const [k, p] of pres.entries()) await txn.add(`n${k}.md`, p, `x${step}`);
+        const seq = (await txn.commit())?.seq ?? 0;
+        for (const p of pres) stored.add(p);
+        rows.push({ seq, pres });
+        evictOld();
+        const actual = Object.fromEntries(
+          j.list({ limit: 100 }).writes.map((w) => [w.seq, w.undoable]),
+        );
+        for (const r of rows) {
+          if (r.pres.every((p) => stored.has(p))) {
+            expect(actual[r.seq], `seq ${r.seq} at step ${step}`).toBe(true);
+          } else {
+            evicted = true;
+            if (actual[r.seq]) deferred = true;
+          }
+        }
+      }
+      // The run reaches size eviction, and the new rule keeps an entry the old
+      // one had already evicted.
+      expect(evicted).toBe(true);
+      expect(deferred).toBe(true);
+    },
+  );
 });
 
 describe('Journal.open validation', () => {
