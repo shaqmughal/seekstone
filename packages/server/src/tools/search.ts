@@ -1,8 +1,10 @@
+import type { SearchResult } from 'minisearch';
 import { z } from 'zod';
 import type { ServerContext } from '../context.js';
 import { extractExcerpt } from '../index/excerpt.js';
 import { assertTagExists, normalizeTag, noteHasTag } from '../index/tags.js';
-import type { SearchHit } from '../index/types.js';
+import { cjkPairs, comparableWords, hasCjk, typoAllowance } from '../index/tokenize.js';
+import type { IndexedNote, SearchHit } from '../index/types.js';
 import { chunkExcerpt } from '../semantic/excerpt.js';
 import { MAX_ROUTE_WORDS, queryWords, routeToLexical } from '../semantic/route.js';
 import type { Semantic } from '../semantic/state.js';
@@ -127,12 +129,57 @@ function searchTerms(query: string): string[] {
     .filter((t) => t.length > 1);
 }
 
+/**
+ * Chinese and Japanese are indexed as character pairs, so scores alone can't
+ * tell a phrase from a note that has all its pairs apart, or a title from a
+ * longer one that contains it. For a query with such text, put notes titled
+ * exactly as the query first, then rank by how many of its words a note
+ * matches, counting a Chinese or Japanese word only when it is there whole.
+ * Scores order the rest. Other queries keep MiniSearch's order.
+ */
+function wholeMatchesFirst(ctx: ServerContext, input: SearchInput, results: SearchResult[]) {
+  if (!hasCjk(input.query)) return results;
+  const wanted = comparableWords(input.query);
+  const words = [...new Set(wanted)].map((word) => ({
+    word,
+    terms: hasCjk(word) ? cjkPairs(word) : [word],
+  }));
+
+  const tiers: SearchResult[][] = [];
+  for (const r of results) {
+    const note = filterNote(ctx, input, r.id);
+    let tier = 0;
+    if (note && comparableWords(note.title).join(' ') === wanted.join(' ')) tier = words.length + 1;
+    else if (note) {
+      for (const { word, terms } of words) {
+        // Reading the text is the slow part, and only a note with every pair needs it.
+        const matched = terms.every((t) => r.queryTerms.includes(t));
+        if (matched && (terms[0] === word || contains(note, word))) tier++;
+      }
+    }
+    const hits = tiers[tier] ?? [];
+    tiers[tier] = hits;
+    hits.push(r);
+  }
+  return tiers.reverse().flat();
+}
+
+/** Whether an indexed field contains `word`, one of `comparableWords`. */
+function contains(note: IndexedNote, word: string): boolean {
+  const fields = [note.title, note.body, note.tags, note.fmKeys];
+  return (
+    fields.some((f) => f.includes(word)) ||
+    fields.some((f) => f.normalize('NFC').toLowerCase().includes(word))
+  );
+}
+
 function lexicalSearch(ctx: ServerContext, input: SearchInput): Retrieval {
-  const results = ctx.index.search(input.query, {
+  const matches = ctx.index.search(input.query, {
     boost: { title: 3, tags: 2, body: 1 },
-    fuzzy: 0.2,
+    fuzzy: typoAllowance,
     prefix: true,
   });
+  const results = wholeMatchesFirst(ctx, input, matches);
   const terms = searchTerms(input.query);
 
   const hits: SearchHit[] = [];
