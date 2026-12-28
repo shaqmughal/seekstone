@@ -50,6 +50,34 @@ vi.setConfig({ testTimeout: SLOW, hookTimeout: SLOW });
 // The slice is read into memory once in setup; the bench times only indexNotes.
 const SLICE = 100;
 
+// Japanese text is indexed as character pairs, a separate path through the
+// tokenizer. The fixture is English, so these notes are generated: words drawn
+// by a seeded generator (the same every run), about 1,000 characters each.
+const JA_NOTES = 20;
+const JA_WORDS = (
+  '明日 天気 野菜 料理 電車 季節 散歩 音楽 花火 写真 買物 公園 図書館 ' +
+  '自転車 朝食 夕方 海辺 山道 星空 金魚 トマト ラーメン ピアノ カメラ'
+).split(' ');
+const JA_JOINS = 'の を は が に で と も'.split(' ');
+// 夜明け is not in JA_WORDS, so the phrase occurs only where it is planted.
+const JA_PHRASE = '夜明けの天気';
+
+function japaneseNotes(): NoteFile[] {
+  let seed = 42;
+  const pick = (from: string[]) => {
+    seed = (seed * 48271) % 2147483647;
+    return from[seed % from.length] ?? '';
+  };
+  return Array.from({ length: JA_NOTES }, (_, n) => {
+    let raw = n % 5 === 0 ? `今日は${JA_PHRASE}を見る。\n` : '';
+    while (raw.length < 1000) {
+      for (let i = 0; i < 6; i++) raw += pick(JA_WORDS) + pick(JA_JOINS);
+      raw += 'ある。\n';
+    }
+    return { relPath: `ja/${n}.md`, raw, sizeBytes: Buffer.byteLength(raw), mtimeMs: 0 };
+  });
+}
+
 let vaultRoot: string;
 let slice: NoteFile[];
 let ctx: ServerContext;
@@ -90,6 +118,13 @@ describe('index', () => {
       indexNotes(slice);
     }).run();
   });
+
+  test('build Japanese', async ({ bench }) => {
+    const jaNotes = japaneseNotes();
+    await bench(`indexNotes (${JA_NOTES} Japanese notes, in memory)`, () => {
+      indexNotes(jaNotes);
+    }).run();
+  });
 });
 
 describe('search', () => {
@@ -103,6 +138,26 @@ describe('search', () => {
       }),
       bench('rare term', () => {
         search(ctx, { query: 'phlogiston', limit: 10 });
+      }),
+    );
+  });
+
+  // The phrase is planted inside a run, where only the pairs can find it. No
+  // note has the whole sentence, so that case times ranking on shared pairs.
+  test('lexical Japanese', async ({ bench }) => {
+    const jaCtx = { ...ctx, ...indexNotes(japaneseNotes()) };
+    const [top] = search(jaCtx, { query: JA_PHRASE, limit: 1 });
+    if (!jaCtx.notes.get(top?.path ?? '')?.body.includes(JA_PHRASE))
+      throw new Error('the top hit does not contain the Japanese phrase');
+    await bench.compare(
+      bench('Japanese word', () => {
+        search(jaCtx, { query: '天気', limit: 10 });
+      }),
+      bench('Japanese phrase inside a run', () => {
+        search(jaCtx, { query: JA_PHRASE, limit: 10 });
+      }),
+      bench('Japanese sentence, no whole match', () => {
+        search(jaCtx, { query: '夕方の公園で花火の写真を撮ってからラーメンを食べる', limit: 10 });
       }),
     );
   });
