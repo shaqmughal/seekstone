@@ -15,6 +15,7 @@ import {
   resolveAttachment,
   resolveLink,
 } from './resolve.js';
+import { tokenizeForIndex, tokenizeQuery, typoAllowance } from './tokenize.js';
 import type { IndexedNote } from './types.js';
 import { recordUnresolved } from './unresolved.js';
 
@@ -143,9 +144,11 @@ export function indexNotes(
     idField: 'id',
     fields: ['title', 'body', 'tags', 'fmKeys'],
     storeFields: ['id', 'title', 'tags', 'sizeBytes', 'mtimeMs'],
+    tokenize: tokenizeForIndex,
     searchOptions: {
+      tokenize: tokenizeQuery,
       boost: { title: 3, tags: 2, body: 1 },
-      fuzzy: 0.2,
+      fuzzy: typoAllowance,
       prefix: true,
     },
   });
