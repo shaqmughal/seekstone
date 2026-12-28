@@ -14,6 +14,14 @@ describe('routeToLexical', () => {
     expect(routeToLexical('emerald beryl', ['Encyclopedia/E/Emerald.md'])).toBe(false);
   });
 
+  it('counts Chinese and Japanese text as part of the title', () => {
+    expect(routeToLexical('Obsidianの設定', ['Notes/Obsidian.md'])).toBe(false);
+    expect(routeToLexical('Obsidian 插件设置', ['Notes/Obsidian.md'])).toBe(false);
+    expect(routeToLexical('東京2024 大阪1998', ['東京1998 大阪2024.md'])).toBe(false);
+    expect(routeToLexical('Obsidianの設定', ['Notes/Obsidianの設定.md'])).toBe(true);
+    expect(routeToLexical('Obsidianガイド', ['Obsidianガイド.md'.normalize('NFD')])).toBe(true);
+  });
+
   it('only inspects the top N hits and handles empty inputs', () => {
     expect(routeToLexical('handel', [])).toBe(false);
     expect(routeToLexical('', ['Notes/A.md'])).toBe(false);
