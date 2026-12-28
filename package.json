@@ -42,7 +42,7 @@
     "@types/node": "^26.6.6",
     "@vitest/coverage-v8": "^5.1.2",
     "fast-check": "^4.11.0",
-    "jsdom": "^31.0.1",
+    "jsdom": "^31.3.0",
     "markdown-it": "^15.0.3",
     "mermaid": "^13.0.0",
     "tsup": "^9.0.0",
