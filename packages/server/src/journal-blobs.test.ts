@@ -18,6 +18,7 @@ const fail = vi.hoisted(() => ({
   blobStat: false as boolean | string, // true: the next blob; a hash: that blob
   blobStatTimes: 1, // how many stats fail before blobStat clears
   blobStats: 0,
+  blobGone: '', // stats of this hash find no file, as if it had been deleted
   blobRename: '' as '' | 'placed' | 'refused',
   append: false, // the next manifest append fails
 }));
@@ -46,6 +47,7 @@ vi.mock('node:fs', async (importOriginal) => {
   const statSync = ((path: string, ...rest: unknown[]) => {
     const isBlob = /[\\/]blobs[\\/][0-9a-f]{64}$/.test(String(path));
     if (isBlob) fail.blobStats++;
+    if (isBlob && fail.blobGone && String(path).endsWith(fail.blobGone)) return undefined;
     if (
       isBlob &&
       (fail.blobStat === true || (fail.blobStat && String(path).endsWith(fail.blobStat)))
@@ -86,6 +88,7 @@ afterEach(async () => {
   fail.blobScan = false;
   fail.blobStat = false;
   fail.blobStatTimes = 1;
+  fail.blobGone = '';
   fail.blobRename = '';
   fail.append = false;
   await rm(vault, { recursive: true, force: true });
@@ -349,6 +352,23 @@ describe('Journal: a pre-image grown outside Seekstone', () => {
       [1, false],
     ]);
     await expect(readFile(blob('a'.repeat(20)))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});
+
+describe("Journal: the newest entry's pre-image deleted outside Seekstone during its commit", () => {
+  it('counts as 0 bytes, so what an earlier write owed is still evicted', async () => {
+    const j = await Journal.open(vault, { maxBytes: 20, maxEntries: 1000 });
+    await journalWrite({ journal: j }, 't', 'a.md', 'a'.repeat(15), 'x');
+    await journalWrite({ journal: j }, 't', 'b.md', 'b'.repeat(15), 'x');
+    fail.blobGone = contentHash('c'.repeat(15));
+    // Cached: 45 bytes, so every blob is measured. The first two are found: 30 > 20.
+    await journalWrite({ journal: j }, 't', 'c.md', 'c'.repeat(15), 'x');
+    expect(j.storedBytes).toBe(15);
+    expect(j.list({ limit: 10 }).writes.map((w) => [w.seq, w.undoable])).toEqual([
+      [3, false],
+      [2, true],
+      [1, false],
+    ]);
   });
 });
 

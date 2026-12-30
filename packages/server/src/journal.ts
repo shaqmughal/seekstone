@@ -823,7 +823,7 @@ export class Journal {
     this.started = true;
     this.entries.push(entry);
     try {
-      await this.evict();
+      await this.evict(entry);
     } catch (err) {
       // The entry is committed, so the write goes ahead. The old rows are
       // still in the manifest: reread it, and the next commit compacts again.
@@ -971,7 +971,7 @@ export class Journal {
    * manifest rewritten atomically; over the byte cap, the oldest entries'
    * blobs are removed but the rows stay (listed as undoable: false).
    */
-  private async evict(): Promise<void> {
+  private async evict(newest: JournalEntry): Promise<void> {
     const refs = new Map<string, number>();
     for (const e of this.entries) {
       for (const f of e.files) {
@@ -1004,12 +1004,7 @@ export class Journal {
     // once, even one an older row shares, since evicting that row frees
     // nothing. So the cap can run over by one entry's pre-images.
     const own = new Set<string>();
-    for (const f of this.entries.at(-1)?.files ?? []) if (f.preHash !== null) own.add(f.preHash);
-    const ownBytes = (): number => {
-      let n = 0;
-      for (const hash of own) n += this.blobSizes.get(hash) ?? 0;
-      return n;
-    };
+    for (const f of newest.files) if (f.preHash !== null) own.add(f.preHash);
     // The byte cap counts real sizes: over it, every blob is measured on disk
     // first, so a cached size that's too high can't delete undo history the
     // cap allows. This check uses the full total, the newest entry's
@@ -1021,7 +1016,8 @@ export class Journal {
     // Summed after measuring, which can change the cached sizes. The loop below
     // never drops the newest entry's blobs (it still references them), so
     // `left` stays right while it runs.
-    const left = ownBytes();
+    let left = 0;
+    for (const hash of own) left += this.blobSizes.get(hash) ?? 0;
     for (
       let i = 0;
       sized && this.totalBytes - left > this.config.maxBytes && i < this.entries.length - 1;
