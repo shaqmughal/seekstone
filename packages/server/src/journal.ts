@@ -1012,14 +1012,16 @@ export class Journal {
     };
     // The byte cap counts real sizes: over it, every blob is measured on disk
     // first, so a cached size that's too high can't delete undo history the
-    // cap allows. If a size can't be read, nothing is evicted for size (the
-    // entry cap still applies): keeping history beats deleting it on a guess.
-    let left = ownBytes();
-    const sized = this.totalBytes - left <= this.config.maxBytes || this.measureBlobs();
-    // Measured sizes can differ from cached ones, so sum again. The loop below
+    // cap allows. This check uses the full total, the newest entry's
+    // pre-images included, so an older blob that grew outside Seekstone is
+    // caught by this commit. If a size can't be read, nothing is evicted for
+    // size (the entry cap still applies): keeping history beats deleting it on
+    // a guess.
+    const sized = this.totalBytes <= this.config.maxBytes || this.measureBlobs();
+    // Summed after measuring, which can change the cached sizes. The loop below
     // never drops the newest entry's blobs (it still references them), so
     // `left` stays right while it runs.
-    left = ownBytes();
+    const left = ownBytes();
     for (
       let i = 0;
       sized && this.totalBytes - left > this.config.maxBytes && i < this.entries.length - 1;

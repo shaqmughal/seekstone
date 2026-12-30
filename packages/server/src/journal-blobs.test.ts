@@ -336,6 +336,22 @@ describe('Journal: byte-cap eviction after damage outside Seekstone, with no rep
   });
 });
 
+describe('Journal: a pre-image grown outside Seekstone', () => {
+  it('is measured when only the new entry takes the cached total over the cap', async () => {
+    const j = await Journal.open(vault, { maxBytes: 20, maxEntries: 1000 });
+    await journalWrite({ journal: j }, 't', 'a.md', 'a'.repeat(20), 'x');
+    await writeFile(blob('a'.repeat(20)), 'z'.repeat(100));
+    // Cached: 20 + 20 bytes, of which the new entry's 20 don't count. Real: 100 + 20.
+    await journalWrite({ journal: j }, 't', 'b.md', 'b'.repeat(20), 'x');
+    expect(j.storedBytes).toBe(20);
+    expect(j.list({ limit: 10 }).writes.map((w) => [w.seq, w.undoable])).toEqual([
+      [2, true],
+      [1, false],
+    ]);
+    await expect(readFile(blob('a'.repeat(20)))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});
+
 describe('Journal: the cost of counting real sizes', () => {
   it('measures nothing while the journal is under its byte cap', async () => {
     const a = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 5 });
