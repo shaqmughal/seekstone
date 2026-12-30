@@ -7,14 +7,7 @@ import fg from 'fast-glob';
  * Excalidraw saves as `.excalidraw` (sometimes `.excalidraw.md` — handled in classify()).
  */
 export type FileKind =
-  | 'note'
-  | 'image'
-  | 'pdf'
-  | 'excalidraw'
-  | 'canvas'
-  | 'video'
-  | 'audio'
-  | 'other';
+  'note' | 'image' | 'pdf' | 'excalidraw' | 'canvas' | 'video' | 'audio' | 'other';
 
 export interface FileEntry {
   absPath: string;
