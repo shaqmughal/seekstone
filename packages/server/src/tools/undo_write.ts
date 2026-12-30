@@ -8,7 +8,7 @@ import { addNoteBacklinks, removeNoteBacklinks, restoreInboundRefs } from '../in
 import { buildDoc, removeDoc, upsertDoc } from '../index/doc.js';
 import { isVoid, type JournalEntry } from '../journal.js';
 import { assertWritable, isReadable, isWritable, reservedFolder } from '../policy.js';
-import { keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
+import { containVaultPath, keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
 import { planSessionUndo, type UndoPlan } from './undo-plan.js';
 
 export const UndoWriteInput = z.object({
@@ -78,6 +78,7 @@ export async function undoWrite(
   rawInput: UndoWriteInput,
 ): Promise<UndoWriteResult> {
   const input = UndoWriteInput.parse(rawInput);
+  if (input.dryRun) throw new Error('dryRun previews a session undo: pass session with it.');
   const journal = await openJournal(ctx);
 
   // Entries that touched a path outside SEEKSTONE_READ_PATHS are invisible:
@@ -236,17 +237,25 @@ export async function undoSession(
   if (input.seq !== undefined) throw new Error('Pass seq or session, not both.');
   const journal = await openJournal(ctx);
   const all = journal.since(0);
+  const visible = (p: string) => isReadable(ctx.policy, p);
+  // Only rows list_writes shows name or count a session; hidden ones still go to the planner.
+  const listed = (e: JournalEntry) => !isVoid(e) && e.files.every((f) => visible(f.path));
   // `last` skips rows from before sessions were recorded (they have none).
+  const other = (e: JournalEntry) => e.session !== undefined && e.session !== journal.session;
   const id =
     session === 'current'
       ? journal.session
       : session === 'last'
-        ? all.findLast((e) => e.session !== undefined && e.session !== journal.session)?.session
+        ? all.findLast((e) => other(e) && listed(e))?.session
         : session;
   if (id === undefined) throw new Error('No earlier session has writes in the journal.');
   // Void rows stay in: one may carry the session's start mark (no files, so no groups).
-  const entries = all.filter((e) => e.session === id);
-  if (entries.length === 0 && id !== journal.session) {
+  // `./A.md` and `A.md` are one file, so paths are planned in their normal form.
+  const norm = (p: string) => vaultRelative(ctx.vaultRoot, containVaultPath(ctx.vaultRoot, p));
+  const entries = all
+    .filter((e) => e.session === id)
+    .map((e) => ({ ...e, files: e.files.map((f) => ({ ...f, path: norm(f.path) })) }));
+  if (!entries.some(listed) && id !== journal.session) {
     throw new Error(`Session ${id} not found in the journal (list_writes shows sessions).`);
   }
   if (!input.dryRun) {
@@ -254,7 +263,6 @@ export async function undoSession(
     throw new Error(JSON.stringify({ error: 'session_undo_apply_unavailable', hint }));
   }
   // Read in parallel: one after another, 50 paths cost 50 thread-pool trips.
-  const visible = (p: string) => isReadable(ctx.policy, p);
   const paths = new Set(entries.flatMap((e) => e.files.map((f) => f.path)).filter(visible));
   const current = new Map<string, string | null>();
   await Promise.all(
@@ -272,8 +280,8 @@ export async function undoSession(
     visible,
     writable: (p) => isWritable(ctx.policy, p),
   });
-  const client = entries.findLast((e) => typeof e.client === 'string')?.client ?? null;
-  const writes = entries.filter((e) => !isVoid(e)).length;
+  const client = entries.findLast((e) => listed(e) && typeof e.client === 'string')?.client ?? null;
+  const writes = entries.filter(listed).length;
   return { session: id, client, writes, ...plan };
 }
 

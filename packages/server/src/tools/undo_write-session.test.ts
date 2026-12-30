@@ -144,6 +144,8 @@ it('returns a clear error, and changes nothing, for bad session calls', async ()
     [{ session: 'cccccccc', dryRun: true }, 'Session cccccccc not found'],
     [{ session: 'last', dryRun: true }, 'No earlier session'],
     [{ session: 'current' }, 'session_undo_apply_unavailable'],
+    [{ dryRun: true }, 'dryRun previews a session undo'],
+    [{ seq: 1, dryRun: true }, 'dryRun previews a session undo'],
   ] as const;
   for (const [args, msg] of errors) expect((await undo(args))?.text).toContain(msg);
   expect(await snapshot()).toEqual(before);
@@ -202,4 +204,20 @@ it("keeps the session's start when its first write was voided", async () => {
     restore: [{ path: 'B.md', to: 'previous' }],
     notUndoable: [],
   });
+});
+
+it('plans ./D.md and D.md as one file', async () => {
+  await createNote(ctx, { path: './D.md', content: 'one' });
+  await append(ctx, { path: 'D.md', content: 'two' });
+  expect(await preview()).toMatchObject({ restore: [{ path: 'D.md', to: 'absent' }], skipped: [] });
+});
+
+it("doesn't name or count a session's hidden writes", async () => {
+  await createNote(await open('bbbbbbbb'), { path: 'Secret/X.md', content: 'x' });
+  await createNote(ctx, { path: 'Secret/Y.md', content: 'y' });
+  await append(ctx, { path: 'A.md', content: 'one' });
+  ctx.policy = parseWritePolicy({ SEEKSTONE_READ_PATHS: '!Secret/**' });
+  expect(await preview()).toMatchObject({ writes: 1 });
+  expect((await undo({ session: 'last', dryRun: true }))?.text).toContain('No earlier session');
+  expect((await undo({ session: 'bbbbbbbb', dryRun: true }))?.text).toContain('not found');
 });
