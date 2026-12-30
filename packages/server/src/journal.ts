@@ -54,13 +54,13 @@ import { writeAll } from './write-all.js';
  * blobs) and count-capped (`SEEKSTONE_HISTORY_MAX_ENTRIES`, default 1000).
  * Over the size cap, eviction drops the oldest entries' blobs; the entry stays
  * listed with `undoable: false`. The size check leaves out the pre-images of
- * the entry being committed, which count from the next commit on, so a write
- * that fails after its commit never evicts older history to make room for
- * its own pre-images; the cap can run over by one entry's pre-images until
- * then. That commit still evicts what an earlier write owed under the byte
- * cap, and the entry cap still applies. Over the entry cap, the oldest rows are
- * deleted from the manifest along with their blobs, so they stop being listed
- * (WRITE-SAFETY, retention). `SEEKSTONE_HISTORY=0`
+ * the entry being committed, which count from the next commit on (never, if
+ * its row is voided first), so a write that fails after its commit has not
+ * evicted older history to make room for its own pre-images; the cap can run
+ * over by one entry's pre-images until then. That commit still evicts what an
+ * earlier write owed under the byte cap, and the entry cap still applies.
+ * Over the entry cap, the oldest rows are deleted from the manifest along with
+ * their blobs, so they stop being listed (WRITE-SAFETY, retention). `SEEKSTONE_HISTORY=0`
  * disables the journal entirely (ctx.journal is undefined; tools skip it).
  *
  * Several server processes can share a vault. Every manifest change holds
