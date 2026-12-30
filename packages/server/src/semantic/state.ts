@@ -15,8 +15,7 @@ import { maxsimRerankHits } from './rerank.js';
 import { type SemanticHit, SemanticStore } from './store.js';
 
 export type SemanticProgress =
-  | { state: 'building'; done: number; total: number }
-  | { state: 'ready' };
+  { state: 'building'; done: number; total: number } | { state: 'ready' };
 
 /** The slice of ServerContext the semantic index needs (avoids an import cycle). */
 export interface SemanticCtx {
