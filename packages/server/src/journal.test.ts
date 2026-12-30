@@ -261,15 +261,19 @@ describe('byte cap leaves out the newest entry (SHA-723)', () => {
     expect(j.storedBytes).toBe(20);
   });
 
-  it('an entry larger than the cap costs older history only from the next commit', async () => {
+  it('an entry larger than the cap stays undoable until the next commit, which evicts it even if that write fails', async () => {
     const j = await Journal.open(vault, { maxBytes: 10, maxEntries: 1e6 });
     await journalWrite({ journal: j }, 't', 'a.md', '12345', 'x');
     await journalWrite({ journal: j }, 't', 'b.md', 'z'.repeat(50), 'y');
     expect(undoable(j)).toEqual({ 1: true, 2: true });
     expect(j.storedBytes).toBe(55);
-    await journalWrite({ journal: j }, 't', 'c.md', 'abcde', 'z');
+    const third = await journalWrite({ journal: j }, 't', 'c.md', 'abcde', 'z');
     expect(undoable(j)).toEqual({ 1: false, 2: false, 3: true });
     expect(j.storedBytes).toBe(5);
+    // The third write fails after its commit: what it evicted stays evicted.
+    await j.voidEntry(third?.seq ?? 0);
+    expect(undoable(j)).toEqual({ 1: false, 2: false });
+    expect(j.storedBytes).toBe(0);
   });
 
   // Main's rule, as a model: count every stored pre-image, the newest entry's

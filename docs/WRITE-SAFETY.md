@@ -376,7 +376,11 @@ append evicts nothing. A write that fails after its row is committed (a
 re-check conflict or a failed rename, below and §4) is never the cause of
 size eviction: its own pre-images don't count toward the byte cap during its
 commit. That commit can still evict what an earlier write owed, under either
-cap. Void rows count toward `SEEKSTONE_HISTORY_MAX_ENTRIES`
+cap. So when some writes fail after their commit, which older entries have
+lost undo at a given moment can differ from what a server older than this
+rule would have evicted, and can be fewer; the difference comes only from
+pre-images shared with an older row and from eviction an earlier write owed.
+Void rows count toward `SEEKSTONE_HISTORY_MAX_ENTRIES`
 like any row, as older servers count them, and the next commit that succeeds
 applies the caps, so a run of failed appends can leave the manifest over the
 cap until then, and can then push old entries out. A server older than void
