@@ -9,7 +9,11 @@ export interface UndoPlan {
   restore: { path: string; to: 'previous' | 'absent' }[];
   /** Only paths the read scope shows. */
   skipped: { paths: string[]; reason: 'changed_since' | 'chain_broken' | 'out_of_scope' }[];
-  /** Groups whose pre-session state was evicted, and the entries that held it. */
+  /**
+   * Groups whose pre-session state was evicted, and the entries that held it.
+   * When compaction dropped the session's first rows, every group is here
+   * with no seqs: those entries are gone.
+   */
   notUndoable: { paths: string[]; seqs: number[] }[];
 }
 
@@ -31,7 +35,17 @@ export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): U
   // Union-find: the paths of one entry form one group, so a move's old path,
   // new path and relinked notes stay together.
   const parent = new Map<string, string>();
-  const find = (p: string): string => (parent.get(p) === p ? p : find(parent.get(p) as string));
+  // Path halving: without it, a note relinked by many moves gets a parent
+  // chain one link longer per move, and planning goes quadratic.
+  const find = (p: string): string => {
+    let x = p;
+    for (let up = parent.get(x) as string; up !== x; up = parent.get(x) as string) {
+      const grand = parent.get(up) as string;
+      parent.set(x, grand);
+      x = grand;
+    }
+    return x;
+  };
   for (const e of entries) {
     for (const f of e.files) {
       const s = state.get(f.path);
@@ -46,20 +60,32 @@ export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): U
     }
   }
   const groups = new Map<string, string[]>();
-  for (const p of state.keys()) groups.set(find(p), [...(groups.get(find(p)) ?? []), p]);
+  for (const p of state.keys()) {
+    const root = find(p);
+    const group = groups.get(root);
+    if (group === undefined) groups.set(root, [p]);
+    else group.push(p);
+  }
 
+  // Without the session's first row, a path's earliest remaining pre-image may
+  // be one the session wrote, and paths only in the dropped rows are missing.
+  // A voided first row keeps the mark but has no files.
+  const first = entries.find((e) => e.files.length > 0 || e.sessionStart === true);
+  const truncated = first?.sessionStart !== true;
   const plan: UndoPlan = { restore: [], skipped: [], notUndoable: [] };
   for (const paths of groups.values()) {
     const at = (p: string) => state.get(p) as NonNullable<ReturnType<typeof state.get>>;
     // Hidden names never reach the result; a group with none shown is left out.
-    const shown = paths.filter(io.visible);
+    const shown = paths.filter((p) => io.visible(p));
     const evicted = paths.filter(
       (p) => at(p).before !== null && !io.hasPreimage(at(p).before as string),
     );
-    if (shown.length < paths.length || !paths.every(io.writable)) {
+    if (shown.length < paths.length || !paths.every((p) => io.writable(p))) {
       if (shown.length > 0) plan.skipped.push({ paths: shown, reason: 'out_of_scope' });
     } else if (paths.some((p) => at(p).broken)) {
       plan.skipped.push({ paths, reason: 'chain_broken' });
+    } else if (truncated) {
+      plan.notUndoable.push({ paths, seqs: [] });
     } else if (evicted.length > 0) {
       const seqs = [...new Set(evicted.map((p) => at(p).seq))].sort((a, b) => a - b);
       plan.notUndoable.push({ paths, seqs });

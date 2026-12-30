@@ -35,7 +35,7 @@ import { writeAll } from './write-all.js';
  * states dedupe for free) and appends one JSONL line to
  * `<vault>/.seekstone/history/manifest.jsonl`:
  *
- *   { seq, ts, tool, files: [{ path, preHash, postHash }], undoOf?, session, client }
+ *   { seq, ts, tool, files: [{ path, preHash, postHash }], undoOf?, session, client, sessionStart? }
  *
  * `preHash: null` = the file did not exist before (a create); `postHash:
  * null` = it does not exist after (a delete or move-away). Only pre-images
@@ -86,6 +86,13 @@ export interface JournalEntry {
   session?: string;
   /** That process's MCP client name; null when it had none. Absent on older rows. */
   client?: string | null;
+  /**
+   * True on the first row a `Journal` commits. Compaction drops rows from the
+   * front, so a session whose rows don't include this one has lost its start.
+   * That holds only with one `Journal` per session ID: a second instance in
+   * the same process marks its own first row, which can hide a dropped start.
+   */
+  sessionStart?: true;
 }
 
 /**
@@ -220,6 +227,20 @@ function appendDurable(dest: string, data: Buffer): void {
 }
 
 /**
+ * The file's change time, or -1 ("reread") if it can't be read. Called after
+ * an append whose handle is closed (a file system may update it on close).
+ * Never throws: the append is durable, and a failed cache read must not
+ * turn it into a failed commit.
+ */
+function ctimeAfterAppend(dest: string): number {
+  try {
+    return statSync(dest).ctimeMs;
+  } catch {
+    return -1;
+  }
+}
+
+/**
  * One tool call's worth of journaling. `add` stores each file's pre-image;
  * `commit` appends the manifest line. Tools call both BEFORE the first vault
  * byte changes. Multi-file tools (move_note, rename_heading) add every
@@ -243,9 +264,21 @@ export class Journal {
   private readonly log?: Logger;
   private entries: JournalEntry[] = [];
   private nextSeq = 1;
-  /** Identity and length of the manifest as last read; a new inode means it was compacted. */
-  /** The manifest's inode, exact (see `exactIno`). */
+  /** Set once this instance has committed a row, which carries `sessionStart`. */
+  private started = false;
+  /**
+   * Identity and length of the manifest as last read; a new inode means it
+   * was compacted. The inode is exact (see `exactIno`). A freed inode can be
+   * reused by a later compaction, so the change time is compared too
+   * (SHA-688). It comes from the number stat `load` already does: no BigInt
+   * work on every commit, and as `ctimeMs` it still resolves well under a
+   * microsecond. A file system with a coarse clock (ext4 before Linux 6.13
+   * ticks every 1 to 10 ms) can give two compactions the same change time,
+   * so this narrows the window rather than closing it; commits still check
+   * the last line under the lock. -1 means "reread".
+   */
   private manifestIno: number | bigint = -1;
+  private manifestCtime = -1;
   private manifestOffset = 0;
   /** Bytes after the last newline: an append in flight, or torn by a crash. */
   private tailBytes = 0;
@@ -286,7 +319,10 @@ export class Journal {
     this.log = log;
   }
 
-  /** Open (or create) the journal under `vaultRoot`, loading the manifest into memory. */
+  /**
+   * Open (or create) the journal under `vaultRoot`, loading the manifest into memory.
+   * Open one per process: each instance marks its first row `sessionStart`.
+   */
   static async open(
     vaultRoot: string,
     config: JournalConfig,
@@ -381,40 +417,57 @@ export class Journal {
       now.ino,
       () => statSync(this.manifestPath, { throwIfNoEntry: false, bigint: true })?.ino,
     );
-    if (!reread && ino === this.manifestIno && now.size === known) return false;
-    const fh = await open(this.manifestPath, 'r');
+    if (
+      !reread &&
+      ino === this.manifestIno &&
+      now.ctimeMs === this.manifestCtime &&
+      now.size === known
+    )
+      return false;
     let buf: Buffer;
     let start: number;
     try {
-      const st = await fh.stat();
-      const stIno = Number.isSafeInteger(st.ino) ? st.ino : (await fh.stat({ bigint: true })).ino;
-      const read = async (from: number): Promise<Buffer> => {
-        const b = Buffer.alloc(st.size - from);
-        return b.subarray(0, (await fh.read(b, 0, b.length, from)).bytesRead);
-      };
-      let replaced = stIno !== this.manifestIno || st.size < this.manifestOffset;
-      start = replaced ? 0 : this.manifestOffset - this.lastLine.length;
-      buf = await read(start);
-      if (!replaced) {
-        // Our last line must still be there, or the rows after it were rolled
-        // back and rewritten: read from the start, or we'd read mid-row.
-        const n = this.lastLine.length;
-        if (buf.subarray(0, n).equals(this.lastLine)) {
-          buf = buf.subarray(n);
-          start += n;
-        } else {
-          replaced = true;
-          start = 0;
-          buf = await read(0);
+      const fh = await open(this.manifestPath, 'r');
+      try {
+        const st = await fh.stat();
+        const stIno = Number.isSafeInteger(st.ino) ? st.ino : (await fh.stat({ bigint: true })).ino;
+        const read = async (from: number): Promise<Buffer> => {
+          const b = Buffer.alloc(st.size - from);
+          return b.subarray(0, (await fh.read(b, 0, b.length, from)).bytesRead);
+        };
+        let replaced = stIno !== this.manifestIno || st.size < this.manifestOffset;
+        start = replaced ? 0 : this.manifestOffset - this.lastLine.length;
+        buf = await read(start);
+        if (!replaced) {
+          // Our last line must still be there, or the rows after it were rolled
+          // back and rewritten: read from the start, or we'd read mid-row.
+          const n = this.lastLine.length;
+          if (buf.subarray(0, n).equals(this.lastLine)) {
+            buf = buf.subarray(n);
+            start += n;
+          } else {
+            replaced = true;
+            start = 0;
+            buf = await read(0);
+          }
         }
+        if (replaced) {
+          this.entries = [];
+          this.manifestIno = stIno;
+          this.lastLine = Buffer.alloc(0);
+        }
+        // The change time of what we read: a later append or compaction changes it.
+        this.manifestCtime = st.ctimeMs;
+      } finally {
+        await fh.close();
       }
-      if (replaced) {
-        this.entries = [];
-        this.manifestIno = stIno;
-        this.lastLine = Buffer.alloc(0);
-      }
-    } finally {
-      await fh.close();
+    } catch (err) {
+      // A read that failed part way may have recorded a replaced manifest's
+      // identity without its rows. Forget it: the next load reads from the
+      // start instead of trusting the fast path.
+      this.manifestIno = -1;
+      this.manifestCtime = -1;
+      throw err;
     }
     const end = buf.lastIndexOf(0x0a) + 1;
     if (end > 0) {
@@ -737,6 +790,7 @@ export class Journal {
     if (undoOf !== undefined) entry.undoOf = undoOf;
     entry.session = this.session;
     entry.client = this.client;
+    if (!this.started) entry.sessionStart = true;
     // A torn last line (a failed or crashed append) is cut off first, under
     // the lock: completing it with a newline could turn it into a valid row
     // that duplicates this entry's seq.
@@ -754,9 +808,13 @@ export class Journal {
       this.rollBackAppend(entry);
       throw err;
     }
+    // Our own append changes the change time; keep the next `load` to one stat.
+    // Outside the try: the row is durable, so a failed stat only forces a reread.
+    this.manifestCtime = ctimeAfterAppend(this.manifestPath);
     this.manifestOffset += line.length;
     this.lastLine = line;
     this.nextSeq++;
+    this.started = true;
     this.entries.push(entry);
     try {
       await this.evict();
@@ -781,9 +839,7 @@ export class Journal {
    * written, the cut alone stays and the seq is free again.
    */
   private rollBackAppend(failed: JournalEntry): void {
-    // `undoOf` its own seq: an older server's default undo skips it as an undo.
-    const { seq, ts } = failed;
-    const entry: JournalEntry = { seq, ts, tool: VOID_TOOL, files: [], undoOf: seq };
+    const entry = voidRow(failed.seq, failed.ts);
     const line = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
     try {
       const fd = openSync(this.manifestPath, 'r+');
@@ -949,13 +1005,86 @@ export class Journal {
       await dropBlobs(this.entries[i] as JournalEntry);
     }
     if (rewrite) {
-      const lines = this.entries.map((e) => `${JSON.stringify(e)}\n`);
-      writeDurable(this.manifestPath, lines.join(''));
-      const st = statSync(this.manifestPath);
-      this.manifestIno = exactIno(st.ino, () => statSync(this.manifestPath, { bigint: true }).ino);
-      this.manifestOffset = st.size;
-      this.lastLine = Buffer.from(lines.at(-1) ?? '', 'utf8');
+      this.rewriteManifest(this.entries);
       this.log?.debug('journal: manifest compacted', { entries: this.entries.length });
+    }
+  }
+
+  /** Called with the lock held. Replace the manifest atomically with `entries`' rows. */
+  private rewriteManifest(entries: JournalEntry[]): void {
+    const lines = entries.map((e) => `${JSON.stringify(e)}\n`);
+    writeDurable(this.manifestPath, lines.join(''));
+    const st = statSync(this.manifestPath);
+    this.manifestIno = exactIno(st.ino, () => statSync(this.manifestPath, { bigint: true }).ino);
+    this.manifestCtime = st.ctimeMs;
+    this.manifestOffset = st.size;
+    this.tailBytes = 0;
+    this.lastLine = Buffer.from(lines.at(-1) ?? '', 'utf8');
+  }
+
+  /**
+   * Replace row `seq` with a void row (same seq and ts), for a write that
+   * never landed: the re-check before the rename found the note changed
+   * (SHA-670). The manifest is rewritten atomically, as compaction does, even
+   * for the last row: cutting that row first would free its seq if the
+   * process stopped before the void row was written. Pre-images only that
+   * row used are then removed. Never throws: if
+   * voiding fails it logs a warning and the row stays, which reads like a
+   * crash between the journal commit and the write (WRITE-SAFETY §9).
+   */
+  async voidEntry(seq: number): Promise<void> {
+    try {
+      await this.enqueue(() =>
+        this.withLock(async () => {
+          // As in `commit`: catch up with other processes first.
+          if (!this.lastLineOnDisk()) this.manifestIno = -1;
+          await this.load(this.tailBytes > 0);
+          const i = this.entries.findIndex((e) => e.seq === seq);
+          const row = this.entries[i];
+          if (row === undefined || isVoid(row)) return;
+          const next = this.entries.slice();
+          // Keep the session fields: a session undo finds its rows, and
+          // whether compaction dropped its first one, by them.
+          const { session, client, sessionStart } = row;
+          next[i] = { ...voidRow(seq, row.ts), session, client, sessionStart };
+          this.rewriteManifest(next);
+          this.entries = next;
+          await this.dropOrphanBlobs(row);
+        }),
+      );
+    } catch (err) {
+      this.manifestIno = -1;
+      this.log?.warn('journal: could not void the row of a write that was not made', {
+        seq,
+        error: String(err),
+      });
+    }
+  }
+
+  /**
+   * Called with the lock held, after `row` left the manifest. Remove the
+   * pre-images only `row` used: no row can restore them, and they would count
+   * against the byte cap until the history is cleared. Safe for the same
+   * reason eviction is: a commit that reuses one of these blobs checks it on
+   * disk under the lock and stores it again.
+   */
+  private async dropOrphanBlobs(row: JournalEntry): Promise<void> {
+    const used = new Set<string>();
+    for (const e of this.entries) {
+      for (const f of e.files) if (f.preHash !== null) used.add(f.preHash);
+    }
+    for (const f of row.files) {
+      const hash = f.preHash;
+      if (hash === null || used.has(hash) || !this.blobSizes.has(hash)) continue;
+      try {
+        await rm(join(this.blobDir, hash), { force: true });
+      } catch (err) {
+        // The row is already void. A blob left behind only takes space.
+        this.log?.debug('journal: could not remove an unused pre-image', { error: String(err) });
+        continue;
+      }
+      this.totalBytes -= this.blobSizes.get(hash) ?? 0;
+      this.blobSizes.delete(hash);
     }
   }
 }
@@ -1221,9 +1350,14 @@ export async function journalWrite(
   path: string,
   pre: string | null,
   post: string | null,
-): Promise<void> {
-  if (!ctx.journal) return;
+): Promise<JournalEntry | undefined> {
+  if (!ctx.journal) return undefined;
   const txn = ctx.journal.begin(tool);
   await txn.add(path, pre, post);
-  await txn.commit();
+  return txn.commit();
+}
+
+/** SHA-662's void row for `seq`. `undoOf` its own seq: an older server's default undo skips it as an undo. */
+function voidRow(seq: number, ts: string): JournalEntry {
+  return { seq, ts, tool: VOID_TOOL, files: [], undoOf: seq };
 }

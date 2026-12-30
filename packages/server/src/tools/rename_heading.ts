@@ -8,7 +8,8 @@ import { assertHashMatch, contentHash } from '../content-hash.js';
 import type { ServerContext } from '../context.js';
 import { addNoteBacklinks, removeNoteBacklinks } from '../index/backlinks.js';
 import { buildDoc, upsertDoc } from '../index/doc.js';
-import { resolveLink } from '../index/resolve.js';
+import { cachedResolveMaps } from '../index/generation.js';
+import { type ResolveMaps, resolveLink } from '../index/resolve.js';
 import { assertWritable, canWrite } from '../policy.js';
 import { resolveVaultPath } from '../vault-path.js';
 import { mapUnfencedLines } from './rewrite_links.js';
@@ -136,6 +137,16 @@ export async function renameHeading(
   const newLineText = `${markerPrefix}${input.newHeading}${trailing}`;
   let newRaw = raw.slice(0, heading.byteOffset) + newLineText + raw.slice(lineEnd);
 
+  // Every resolve below runs against ctx.notes before this tool changes it,
+  // so the cached maps are current. Keep every resolve ahead of the index
+  // update. The maps are fetched at the first link that needs resolving, so
+  // a rename nothing points at builds none on a cold cache.
+  let maps: ResolveMaps | undefined;
+  const resolvesToNote = (target: string) => {
+    maps ??= cachedResolveMaps(ctx);
+    return resolveLink(target, ctx.notes, maps) === input.path;
+  };
+
   // Rewrite the note's own references to the renamed heading — same-note
   // anchors ([[#Heading]]) and self-links by name — in the body region only,
   // so the frontmatter stays byte-identical.
@@ -145,7 +156,7 @@ export async function renameHeading(
     bodyRegion,
     input.oldHeading,
     input.newHeading,
-    (target) => target === '' || resolveLink(target, ctx.notes) === input.path,
+    (target) => target === '' || resolvesToNote(target),
   );
   newRaw = newRaw.slice(0, fm.bodyStart) + selfRewrite.content;
 
@@ -167,7 +178,7 @@ export async function renameHeading(
       doc.raw,
       input.oldHeading,
       input.newHeading,
-      (target) => target !== '' && resolveLink(target, ctx.notes) === input.path,
+      (target) => target !== '' && resolvesToNote(target),
     );
     if (count === 0) continue;
     if (!canWrite(ctx.policy, path, ctx.vaultRoot)) {

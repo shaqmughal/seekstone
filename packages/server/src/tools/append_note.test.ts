@@ -3,11 +3,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import MiniSearch from 'minisearch';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { contentHash } from '../content-hash.js';
 import type { ServerContext } from '../context.js';
 import { buildAttachmentIndex } from '../index/resolve.js';
 import type { IndexedNote } from '../index/types.js';
+import { HISTORY_DIR, Journal } from '../journal.js';
 import { PERMISSIVE_POLICY } from '../policy.js';
 import { appendNote } from './append_note.js';
+import { listWrites } from './list_writes.js';
+import { undoWrite } from './undo_write.js';
 
 function buildCtx(
   vaultRoot: string,
@@ -181,5 +185,63 @@ describe('appendNote', () => {
     await expect(appendNote(ctx, { path: '../outside.md', content: 'Bad.' })).rejects.toThrow(
       'Path outside vault',
     );
+  });
+});
+
+describe('appendNote re-check before the rename (SHA-670)', () => {
+  async function journaled() {
+    const vault = await mkdtemp(join(tmpdir(), 'seekstone-append-recheck-'));
+    const journal = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 1000 });
+    const ctx: ServerContext = { ...buildCtx(vault, []), journal };
+    const manifest = () => readFile(join(vault, HISTORY_DIR, 'manifest.jsonl'), 'utf8');
+    return { vault, ctx, journal, manifest };
+  }
+
+  it('keeps an outside edit, fails with hash_conflict and voids its journal row', async () => {
+    const { vault, ctx, manifest } = await journaled();
+    await writeFile(join(vault, 'other.md'), 'other\n', 'utf8');
+    await writeFile(join(vault, 'note.md'), 'one\n', 'utf8');
+    await appendNote(ctx, { path: 'other.md', content: 'more' }); // seq 1
+    const edited = 'one\nedited outside\n';
+    const beforeRename = () => writeFile(join(vault, 'note.md'), edited, 'utf8');
+    const err = await appendNote(ctx, { path: 'note.md', content: 'two' }, { beforeRename }).catch(
+      (e: Error) => JSON.parse(e.message),
+    );
+    expect(err).toEqual({
+      error: 'hash_conflict',
+      stage: 'write',
+      path: 'note.md',
+      expected: contentHash('one\n'),
+      actual: contentHash(edited),
+      hint: 'The note changed on disk while this write was in progress, and nothing was written. Re-read it and retry.',
+    });
+    expect(await readFile(join(vault, 'note.md'), 'utf8')).toBe(edited);
+
+    // Its row (seq 2) is void: not listed, skipped by the default undo, nothing to undo by seq.
+    const row2 = JSON.parse((await manifest()).split('\n')[1] ?? '');
+    expect(row2).toMatchObject({ seq: 2, tool: 'void', files: [] });
+    expect(listWrites(ctx, {})).toMatchObject({ writes: [{ seq: 1 }], total: 1 });
+    const undoErr = await undoWrite(ctx, { seq: 2 }).catch((e: Error) => JSON.parse(e.message));
+    expect(undoErr).toMatchObject({ error: 'nothing_to_undo', seq: 2 });
+    await expect(undoWrite(ctx, {})).resolves.toMatchObject({ seq: 1 });
+    expect(await readFile(join(vault, 'note.md'), 'utf8')).toBe(edited);
+    await rm(vault, { recursive: true, force: true });
+  });
+
+  it('without an outside edit, the result and the journal row are as before', async () => {
+    const { vault, ctx, journal, manifest } = await journaled();
+    await writeFile(join(vault, 'note.md'), 'one\n', 'utf8');
+    const result = await appendNote(ctx, { path: 'note.md', content: 'two' });
+    const after = 'one\n\ntwo';
+    expect(await readFile(join(vault, 'note.md'), 'utf8')).toBe(after);
+    expect(result).toEqual({ path: 'note.md', bytesWritten: 8, contentHash: contentHash(after) });
+    const text = await manifest();
+    const { ts } = JSON.parse(text);
+    const files = [
+      { path: 'note.md', preHash: contentHash('one\n'), postHash: contentHash(after) },
+    ];
+    const row = { seq: 1, ts, tool: 'append_note', files, session: journal.session, client: null };
+    expect(text).toBe(`${JSON.stringify({ ...row, sessionStart: true })}\n`);
+    await rm(vault, { recursive: true, force: true });
   });
 });

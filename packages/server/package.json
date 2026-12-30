@@ -1,6 +1,6 @@
 {
   "name": "seekstone",
-  "version": "0.29.0",
+  "version": "0.30.1",
   "mcpName": "io.github.shaqmughal/seekstone",
   "type": "module",
   "description": "The Obsidian MCP server that needs no plugin, no running Obsidian app — and doesn't blow your context window. Filesystem-direct: single-digit-ms keyword search, ~26 ms local semantic search, ~2 KB payloads, 26 tools.",
@@ -62,8 +62,8 @@
     "bench": "vitest bench --run"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "chokidar": "^6.0.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "chokidar": "^6.0.1",
     "fast-glob": "^3.3.2",
     "minisearch": "^7.1.1",
     "picomatch": "^4.0.7",

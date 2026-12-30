@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { type FileHandle, open, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { contentHash } from './content-hash.js';
 import { type DirSyncDeps, syncDir } from './dir-sync.js';
 
 /** Test seams for `atomicWrite`. Production callers pass nothing. */
@@ -8,6 +10,27 @@ export interface AtomicWriteDeps {
   openFn?: (path: string, flags: string) => Promise<FileHandle>;
   renameFn?: RenameRetryDeps['renameFn'];
   dirSync?: DirSyncDeps;
+  /** Runs after the temp file is closed, before the re-check: an outside edit lands here. */
+  beforeRename?: () => Promise<unknown>;
+  /** Platform and backoff for the rename retry, so tests can act as Windows. */
+  renameRetry?: Pick<RenameRetryDeps, 'platform' | 'sleep'>;
+}
+
+export interface AtomicWriteOptions extends AtomicWriteDeps {
+  /** What the destination must hold right before the rename: this text, or (null) no file. */
+  expect?: string | null;
+}
+
+/** The destination changed after it was read, so `atomicWrite` didn't replace it (SHA-670). */
+export class WriteConflictError extends Error {
+  constructor(
+    readonly path: string,
+    /** `contentHash` of what is there now; null when there is no file. */
+    readonly actualHash: string | null,
+  ) {
+    super(`write conflict: ${path} changed on disk before it could be replaced`);
+    this.name = 'WriteConflictError';
+  }
 }
 
 /**
@@ -28,11 +51,17 @@ export interface AtomicWriteDeps {
  * temp file (SHA-567). They still race on the final rename, and the last one
  * wins. CAS (content-hash.ts) is the conflict-detection layer above this.
  * rename-over-existing works on the full CI OS matrix.
+ *
+ * With `expect`, the destination is read again right before the rename
+ * (SHA-670), so an outside save that landed since the caller read it is
+ * kept and `WriteConflictError` is thrown. On Windows the check runs again
+ * before each rename retry. The read and the compare are still a window: a
+ * save inside it is overwritten.
  */
 export async function atomicWrite(
   absPath: string,
   content: string,
-  { openFn = open, renameFn, dirSync }: AtomicWriteDeps = {},
+  { openFn = open, renameFn, dirSync, beforeRename, renameRetry, expect }: AtomicWriteOptions = {},
 ): Promise<void> {
   const tmpPath = tempPathFor(absPath);
   // A failed open created nothing, so it has nothing to clean up.
@@ -44,13 +73,39 @@ export async function atomicWrite(
     } finally {
       await fh.close();
     }
-    await renameWithRetry(tmpPath, absPath, { renameFn });
+    await beforeRename?.();
+    // Check before every rename attempt, Windows retries included: the rename
+    // is retried because another writer has the note open, so that writer's
+    // save can finish while we wait. A read that hits the same lock waits too.
+    const check = expect === undefined ? undefined : () => recheck(absPath, expect);
+    await renameWithRetry(tmpPath, absPath, { ...renameRetry, renameFn, check });
   } catch (err) {
     // Don't leave the temp file in the vault when the write finally fails.
     await rm(tmpPath, { force: true }).catch(() => {});
     throw err;
   }
   syncDir(dirname(absPath), dirSync);
+}
+
+/**
+ * Throw `WriteConflictError` unless `absPath` holds exactly `expect` (or,
+ * for null, doesn't exist). A match costs a read and a compare, no hash.
+ * Sync, as in the journal: an async read costs four thread-pool round trips.
+ */
+function recheck(absPath: string, expect: string | null): void {
+  let actual: string | null;
+  try {
+    actual = readFileSync(absPath, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    actual = null;
+  }
+  const same =
+    actual === null || expect === null
+      ? actual === expect
+      : actual.length === expect.length && actual === expect;
+  if (same) return;
+  throw new WriteConflictError(absPath, actual === null ? null : contentHash(actual));
 }
 
 /** Longest file name, in bytes, that ext4, APFS and NTFS all accept. */
@@ -106,6 +161,12 @@ export interface RenameRetryDeps {
   platform?: NodeJS.Platform;
   renameFn?: (from: string, to: string) => Promise<void>;
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Runs right before every rename attempt, the first included. Its error is
+   * handled like the rename's: a Windows lock code waits and tries again
+   * (no rename without a check that passed), anything else throws.
+   */
+  check?: () => void;
 }
 
 /**
@@ -121,10 +182,12 @@ export async function renameWithRetry(
     platform = process.platform,
     renameFn = rename,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    check,
   }: RenameRetryDeps = {},
 ): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
+      check?.();
       await renameFn(from, to);
       return;
     } catch (err) {

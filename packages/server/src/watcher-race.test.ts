@@ -56,8 +56,11 @@ function freshCtx(vaultRoot: string): ServerContext {
 // Same as watcher.test.ts: under usePolling, chokidar rescans a folder only
 // when its mtime changes, and on Windows one create can go unseen. Every ~2 s
 // the nudge adds a new non-note file, which changes the folder's mtime.
-async function waitFor(condition: () => boolean, nudge?: () => Promise<void>): Promise<void> {
-  const deadline = Date.now() + 60_000;
+async function waitFor(
+  condition: () => boolean,
+  deadline: number,
+  nudge?: () => Promise<void>,
+): Promise<void> {
   let ticks = 0;
   while (!condition()) {
     if (Date.now() > deadline) throw new Error('waitFor timeout');
@@ -65,6 +68,15 @@ async function waitFor(condition: () => boolean, nudge?: () => Promise<void>): P
     if (nudge && ticks % 100 === 0) await nudge();
     await new Promise((r) => setTimeout(r, 20));
   }
+}
+
+// All of a test's waits share one deadline, 10 s inside the 65 s testTimeout,
+// so a slow first wait can't leave the second one past the runner's limit.
+// Every wait keeps the folder nudge.
+function raceWaiter(dir: string): (condition: () => boolean) => Promise<void> {
+  const deadline = Date.now() + 55_000;
+  const nudge = dirNudger(dir);
+  return (condition) => waitFor(condition, deadline, nudge);
 }
 
 function dirNudger(dir: string): () => Promise<void> {
@@ -100,13 +112,14 @@ describe('watcher reads in flight', () => {
       pollInterval: 50,
       onRawEvent: (event, _abs, rel) => events.push(`${event} ${rel}`),
     });
+    const wait = raceWaiter(tmpDir);
     try {
       await ready;
       hold.file = 'Foo.MD';
       await writeFile(join(tmpDir, 'Foo.MD'), 'gonetext', 'utf8');
-      await waitFor(() => hold.entered, dirNudger(tmpDir));
+      await wait(() => hold.entered);
       await rm(join(tmpDir, 'Foo.MD'));
-      await waitFor(() => events.includes('unlink Foo.MD'), dirNudger(tmpDir));
+      await wait(() => events.includes('unlink Foo.MD'));
       hold.release();
       await settle();
       expect(ctx.notes.has('Foo.MD')).toBe(false);
@@ -119,13 +132,14 @@ describe('watcher reads in flight', () => {
   it('keeps the newer content when an older read finishes last', async () => {
     const ctx = freshCtx(tmpDir);
     const { stop, ready } = startWatcher(ctx, undefined, { usePolling: true, pollInterval: 50 });
+    const wait = raceWaiter(tmpDir);
     try {
       await ready;
       hold.file = 'Foo.MD';
       await writeFile(join(tmpDir, 'Foo.MD'), 'oldtext', 'utf8');
-      await waitFor(() => hold.entered, dirNudger(tmpDir));
+      await wait(() => hold.entered);
       await writeFile(join(tmpDir, 'Foo.MD'), 'newtext plus more words', 'utf8');
-      await waitFor(() => ctx.index.search('newtext').length === 1, dirNudger(tmpDir));
+      await wait(() => ctx.index.search('newtext').length === 1);
       hold.release();
       await settle();
       expect(ctx.index.search('oldtext')).toEqual([]);

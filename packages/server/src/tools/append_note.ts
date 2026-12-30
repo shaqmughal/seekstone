@@ -1,8 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { parseFrontmatter } from '@seekstone/core/frontmatter';
 import { z } from 'zod';
-import { atomicWrite } from '../atomic-write.js';
-import { assertHashMatch, contentHash } from '../content-hash.js';
+import { type AtomicWriteDeps, atomicWrite, WriteConflictError } from '../atomic-write.js';
+import { assertHashMatch, contentHash, writeConflict } from '../content-hash.js';
 import type { ServerContext } from '../context.js';
 import { refreshCachedNote } from '../index/doc.js';
 import { journalWrite } from '../journal.js';
@@ -41,10 +41,14 @@ export interface AppendNoteResult {
  *   - A blank line is inserted before the appended content if the body
  *     does not already end with one (keeps Obsidian's visual spacing).
  *   - The file is written atomically (temp file + rename).
+ *   - If the note changed on disk since it was read, nothing is written and
+ *     the journal row is voided (hash_conflict, `stage: "write"`).
+ * `deps` are `atomicWrite`'s test seams; production callers pass nothing.
  */
 export async function appendNote(
   ctx: ServerContext,
   input: AppendNoteInput,
+  deps?: AtomicWriteDeps,
 ): Promise<AppendNoteResult> {
   assertWritable(ctx.policy, input.path, ctx.vaultRoot);
   const absPath = resolveVaultPath(ctx, input.path);
@@ -62,8 +66,15 @@ export async function appendNote(
   const header = original.slice(0, fm.bodyStart);
   const newContent = `${header}${newBody}`;
 
-  await journalWrite(ctx, 'append_note', input.path, original, newContent);
-  await atomicWrite(absPath, newContent);
+  const entry = await journalWrite(ctx, 'append_note', input.path, original, newContent);
+  try {
+    // An outside save since the read above is kept, not overwritten (SHA-670).
+    await atomicWrite(absPath, newContent, { ...deps, expect: original });
+  } catch (err) {
+    if (!(err instanceof WriteConflictError)) throw err;
+    if (entry) await ctx.journal?.voidEntry(entry.seq);
+    throw writeConflict(input.path, contentHash(original), err.actualHash);
+  }
 
   // Size, mtime, tags and tasks are current now; the watcher re-indexes search terms.
   refreshCachedNote(ctx, input.path, newContent, { keepsLinks: true });
