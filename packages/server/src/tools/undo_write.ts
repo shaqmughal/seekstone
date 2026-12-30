@@ -244,7 +244,8 @@ export async function undoSession(
         ? all.findLast((e) => e.session !== undefined && e.session !== journal.session)?.session
         : session;
   if (id === undefined) throw new Error('No earlier session has writes in the journal.');
-  const entries = all.filter((e) => e.session === id && !isVoid(e));
+  // Void rows stay in: one may carry the session's start mark (no files, so no groups).
+  const entries = all.filter((e) => e.session === id);
   if (entries.length === 0 && id !== journal.session) {
     throw new Error(`Session ${id} not found in the journal (list_writes shows sessions).`);
   }
@@ -272,7 +273,8 @@ export async function undoSession(
     writable: (p) => isWritable(ctx.policy, p),
   });
   const client = entries.findLast((e) => typeof e.client === 'string')?.client ?? null;
-  return { session: id, client, writes: entries.length, ...plan };
+  const writes = entries.filter((e) => !isVoid(e)).length;
+  return { session: id, client, writes, ...plan };
 }
 
 /** The journal, refreshed with what other server processes wrote; throws when off. */

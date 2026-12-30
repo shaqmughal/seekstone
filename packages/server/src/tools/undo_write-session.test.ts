@@ -19,9 +19,9 @@ const log = createLogger({ env: { SEEKSTONE_LOG_LEVEL: 'error' }, stderr: () => 
 let vault: string;
 let ctx: ServerContext;
 
-async function open(session: string, maxBytes = 1e9): Promise<ServerContext> {
+async function open(session: string, maxBytes = 1e9, maxEntries = 1e6): Promise<ServerContext> {
   const { index, notes, backlinks, attachments, unresolved } = await buildIndex(vault);
-  const journal = await Journal.open(vault, { maxBytes, maxEntries: 1e6 }, { session });
+  const journal = await Journal.open(vault, { maxBytes, maxEntries }, { session });
   const base = { index, notes, backlinks, attachments, unresolved, generation: 0, journal };
   return { ...base, vaultRoot: vault, policy: PERMISSIVE_POLICY };
 }
@@ -62,6 +62,7 @@ const RESTORED = Object.entries({
 });
 
 it('plans a create, a patch, a move and a delete, and writes nothing', async () => {
+  expect(await preview()).toMatchObject({ writes: 0, restore: [], notUndoable: [] });
   await createNote(ctx, { path: 'New.md', content: 'fresh' });
   await append(ctx, { path: 'B.md', content: 'more' });
   await moveNote(ctx, { from: 'A.md', to: 'Moved/C.md' });
@@ -162,4 +163,43 @@ it('keeps a 50-write preview to 4 KB with a p95 of 20 ms or less', async () => {
     times.push(performance.now() - start);
   }
   expect(times.sort((a, b) => a - b)[37]).toBeLessThanOrEqual(20);
+});
+
+it('reports a session the history cap trimmed as not undoable, with the reason', async () => {
+  ctx = await open('aaaaaaaa', 1e9, 2);
+  await createNote(ctx, { path: 'N.md', content: 'n1' });
+  await append(ctx, { path: 'N.md', content: 'n2' });
+  await append(ctx, { path: 'N.md', content: 'n3' });
+  // Row 1 (the create) is gone, so seq 2's pre-image is content the session wrote.
+  expect(await preview()).toEqual({
+    session: 'aaaaaaaa',
+    client: null,
+    writes: 2,
+    reason: 'history_trimmed',
+    restore: [],
+    skipped: [],
+    notUndoable: [{ paths: ['N.md'], seqs: [] }],
+  });
+});
+
+it("sees another process's eviction of the session's start before planning", async () => {
+  await append(ctx, { path: 'A.md', content: 'one' });
+  await append(ctx, { path: 'B.md', content: 'two' });
+  await append(await open('bbbbbbbb', 1e9, 2), { path: 'L.md', content: 'other' });
+  expect(await preview()).toMatchObject({
+    reason: 'history_trimmed',
+    restore: [],
+    notUndoable: [{ paths: ['B.md'], seqs: [] }],
+  });
+});
+
+it("keeps the session's start when its first write was voided", async () => {
+  await append(ctx, { path: 'A.md', content: 'one' });
+  await ctx.journal?.voidEntry(1);
+  await append(ctx, { path: 'B.md', content: 'two' });
+  expect(await preview()).toMatchObject({
+    writes: 1,
+    restore: [{ path: 'B.md', to: 'previous' }],
+    notUndoable: [],
+  });
 });
