@@ -375,13 +375,15 @@ them, and `undo_write({ seq })` on one reports `nothing_to_undo`. A failed
 append evicts nothing. A write that fails after its row is committed (a
 re-check conflict or a failed rename, below and §4) doesn't evict history to
 make room for its own pre-images during its own commit. If its row is then
-voided, those pre-images never count toward the byte cap. If the row stays, as
-it does after a failed rename, they count from the next commit on. The failed
-write's commit still evicts what an earlier write owed under the byte cap, and
-the entry cap still applies. Compared with a server older than this rule, a
-failed write usually leaves more history undoable. Where entries share
-pre-images, an older entry can instead lose undo that the older server would
-have kept, and fewer entries can be undoable at that moment.
+voided, a pre-image no other row uses is deleted and no longer counts toward
+the byte cap; one that another row uses still counts for that row. If the row
+stays, as it does after a failed rename, its pre-images count from the next
+commit on. The failed write's commit still evicts what an earlier write owed
+under the byte cap, and the entry cap still applies. Compared with a server
+older than this rule, a failed write at the byte cap usually leaves more
+history undoable. Where entries share pre-images, an older entry can instead
+lose undo that the older server would have kept, and fewer entries can be
+undoable at that moment.
 Void rows count toward `SEEKSTONE_HISTORY_MAX_ENTRIES`
 like any row, as older servers count them, and the next commit that succeeds
 applies the caps, so a run of failed appends can leave the manifest over the
