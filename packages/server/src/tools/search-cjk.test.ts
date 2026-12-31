@@ -67,7 +67,24 @@ describe('ranking', () => {
     ['a mixed word', 'iPhoneの設定', { 'a.md': 'iPhoneの設定' }, { 'Androidの設定.md': '' }],
     ['more of the words', '図書館 天気', { 'a.md': '図書館と天気' }, { '図書館.md': '' }],
     ['a Latin word too', 'Obsidian 設定', { 'a.md': 'Obsidian 設定' }, { '設定.md': '設定' }],
-    ['an exact title', '天気', { '天気.md': '' }, { '天気予報.md': '天気予報について' }],
+    [
+      'a decomposed Latin word too',
+      'café 天気'.normalize('NFD'),
+      { 'a.md': 'café 天気'.normalize('NFD') },
+      { '天気.md': '天気' },
+    ],
+    [
+      'an exact title',
+      '天気',
+      { 'a.md': '---\ntitle: 天気\n---\n' },
+      { '天気予報.md': '天気予報について' },
+    ],
+    [
+      'a file name over the same title',
+      'Obsidianの設定',
+      { 'Obsidianの設定.md': '---\ntitle: Usage\n---\nObsidianの設定' },
+      { 'a.md': '---\ntitle: Obsidianの設定\n---\n' },
+    ],
   ])('puts %s first', (_what, query, winner, rival) => {
     expect(hits({ ...rival, ...winner }, query)).toEqual([
       ...Object.keys(winner),

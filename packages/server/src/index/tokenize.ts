@@ -7,7 +7,7 @@ import MiniSearch from 'minisearch';
 const HAS_CJK_RE = /(?![\p{M}\p{P}])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u;
 const CJK_RUN_RE = /(?![\p{M}\p{P}])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+/gu;
 
-const splitWords = MiniSearch.getDefault('tokenize') as (text: string) => string[];
+export const splitWords = MiniSearch.getDefault('tokenize') as (text: string) => string[];
 
 export function hasCjk(text: string): boolean {
   return HAS_CJK_RE.test(text);
