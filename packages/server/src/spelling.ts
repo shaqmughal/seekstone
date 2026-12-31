@@ -1,8 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 
-// biome-ignore lint/suspicious/noControlCharactersInRegex: matches plain ASCII
-const ASCII = /^[\x00-\x7f]*$/;
+const NON_ASCII = /[\u0080-\uffff]/;
 /** Characters HFS+ skips when it compares names. */
 const IGNORED = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
 
@@ -12,7 +11,7 @@ const IGNORED = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
  * keeps apart, so never allow a path on it alone. Lower, upper, lower: `ẞ` only reaches `ss` by way of `ß`.
  */
 export function foldSpelling(path: string): string {
-  if (ASCII.test(path)) return path.toLowerCase();
+  if (!NON_ASCII.test(path)) return path.toLowerCase();
   return path
     .replace(IGNORED, '')
     .normalize('NFD')
