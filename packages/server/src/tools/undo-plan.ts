@@ -28,6 +28,8 @@ export interface PlanIO {
    * same file. Its chain is then split in two, so neither half can be trusted.
    */
   respelled?(path: string): boolean;
+  /** A folder on the way to this path is a file now, so nothing can be put back there. */
+  blocked?(path: string): boolean;
   visible(path: string): boolean;
   writable(path: string): boolean;
 }
@@ -88,10 +90,8 @@ export function planSessionUndo(unsorted: readonly JournalEntry[], io: PlanIO): 
     // Hidden names never reach the result; a group with none shown is left out.
     const shown = paths.filter((p) => io.visible(p));
     // A path back at its first state needs no pre-image, so losing it blocks nothing.
-    const evicted = paths.filter((p) => {
-      const { before, after } = at(p);
-      return before !== null && before !== after && !io.hasPreimage(before);
-    });
+    const content = paths.filter((p) => at(p).before !== null && at(p).before !== at(p).after);
+    const evicted = content.filter((p) => !io.hasPreimage(at(p).before as string));
     if (shown.length < paths.length || !paths.every((p) => io.writable(p))) {
       if (shown.length > 0) plan.skipped.push({ paths: shown, reason: 'out_of_scope' });
     } else if (paths.some((p) => at(p).broken || io.respelled?.(p) === true)) {
@@ -101,7 +101,10 @@ export function planSessionUndo(unsorted: readonly JournalEntry[], io: PlanIO): 
     } else if (evicted.length > 0) {
       const seqs = [...new Set(evicted.map((p) => at(p).seq))].sort((a, b) => a - b);
       plan.notUndoable.push({ paths, seqs });
-    } else if (paths.some((p) => io.currentHash(p) !== at(p).after)) {
+    } else if (
+      paths.some((p) => io.currentHash(p) !== at(p).after) ||
+      content.some((p) => io.blocked?.(p) === true)
+    ) {
       // Last, as the one reason `force` (part B2) may override.
       plan.skipped.push({ paths, reason: 'changed_since' });
     } else {

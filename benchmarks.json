@@ -105,12 +105,12 @@
     },
     "readOnlySaving": {
       "tokens": 2491,
-      "percent": 42
+      "percent": 43
     },
     "provenance": {
       "report": "packages/harness/fixtures/baseline-reports/schema-tax-seekstone.json",
       "capture": "auto",
-      "commit": "9d19461b"
+      "commit": "e87acb30"
     }
   },
   "guarantees": {

@@ -326,6 +326,39 @@ it('treats a path under a folder that became a file as absent', async () => {
   });
 });
 
+it.each(['Gone/N.md', 'Gone/sub/N.md'])(
+  'never plans to restore %s when Gone is a file now',
+  async (note) => {
+    await mkdir(join(at(note), '..'), { recursive: true });
+    await writeFile(at(note), 'before the session', 'utf8');
+    ctx = await open('aaaaaaaa');
+    await deleteNote(ctx, { path: note });
+    await append(ctx, { path: 'B.md', content: 'more' });
+    expect((await preview()).restore).toHaveLength(2);
+    await rm(at('Gone'), { recursive: true });
+    await writeFile(at('Gone'), 'a file now', 'utf8');
+    expect(await preview()).toMatchObject({
+      restore: [{ path: 'B.md', to: 'previous' }],
+      skipped: [{ paths: [note], reason: 'changed_since' }],
+    });
+  },
+);
+
+it('plans the same whether or not a hidden note exists', async () => {
+  await createNote(ctx, { path: 'Foo.md', content: 'one' });
+  if (!existsSync(at('foo.md'))) await createNote(ctx, { path: 'foo.md', content: 'two' });
+  else await append(ctx, { path: 'foo.md', content: 'two' });
+  for (const path of ['foo.md', 'Foo.md']) {
+    if (existsSync(at(path))) await deleteNote(ctx, { path });
+  }
+  ctx.policy = parseWritePolicy({ SEEKSTONE_READ_PATHS: 'Foo.md' });
+  const without = await preview();
+  await writeFile(at('foo.md'), 'hidden', 'utf8');
+  // Where the disk folds case that also creates Foo.md, which is visible.
+  if (!existsSync(at('Foo.md'))) expect(await preview()).toEqual(without);
+  expect((await preview()).restore).toEqual([]);
+});
+
 it('leaves a move that also touched a hidden path out of the count and client', async () => {
   const other = await open('bbbbbbbb');
   await moveNote(other, { from: 'B.md', to: 'Secret/B.md' });

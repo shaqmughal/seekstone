@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { atomicWrite } from '../atomic-write.js';
@@ -269,6 +269,7 @@ export async function undoSession(
   // Read in parallel: one after another, 50 paths cost 50 thread-pool trips.
   const paths = new Set(entries.flatMap((e) => e.files.map((f) => f.path)).filter(visible));
   const current = new Map<string, string | null>();
+  const blocked = new Set<string>();
   await Promise.all(
     [...paths].map(async (p) => {
       try {
@@ -276,18 +277,22 @@ export async function undoSession(
       } catch (err) {
         // ENOTDIR: a folder on the way is a file now, so the note is gone too.
         const { code } = err as NodeJS.ErrnoException;
-        current.set(p, code === 'ENOENT' || code === 'ENOTDIR' ? null : UNREADABLE);
+        const gone = code === 'ENOENT' || code === 'ENOTDIR';
+        current.set(p, gone ? null : UNREADABLE);
+        if (gone && (await underFile(join(ctx.vaultRoot, p)))) blocked.add(p);
       }
     }),
   );
   const respelled = await respelledPaths(
     ctx,
     new Set(entries.flatMap((e) => e.files.map((f) => f.path))),
+    visible,
   );
   const plan = planSessionUndo(entries, {
     currentHash: (p) => current.get(p) ?? null,
     hasPreimage: (h) => journal.hasPreimage(h),
     respelled: (p) => respelled.has(p),
+    blocked: (p) => blocked.has(p),
     visible,
     writable: (p) => isWritable(ctx.policy, p),
   });
@@ -299,8 +304,28 @@ export async function undoSession(
 /** Matches no hash, so a path that can't be read is planned as changed. */
 const UNREADABLE = 'unreadable';
 
-/** Paths the session may have written as one file under two spellings (see `respellings`). */
-async function respelledPaths(ctx: ServerContext, paths: Set<string>): Promise<Set<string>> {
+/** Whether the nearest thing that exists above a missing path is a file, not a folder. */
+async function underFile(abs: string): Promise<boolean> {
+  for (let dir = dirname(abs); dir !== dirname(dir); dir = dirname(dir)) {
+    try {
+      return !(await stat(dir)).isDirectory();
+    } catch {
+      // Missing too: look one level up.
+    }
+  }
+  return false;
+}
+
+/**
+ * Paths the session may have written as one file under two spellings (see
+ * `respellings`). When one of them is hidden, all count without a look at the
+ * disk, or the plan would show whether the hidden file exists.
+ */
+async function respelledPaths(
+  ctx: ServerContext,
+  paths: Set<string>,
+  visible: (path: string) => boolean,
+): Promise<Set<string>> {
   const spellings = new Map<string, string[]>();
   for (const p of paths) {
     const key = spellingKey(p);
@@ -311,7 +336,9 @@ async function respelledPaths(ctx: ServerContext, paths: Set<string>): Promise<S
   const out = new Set<string>();
   for (const same of spellings.values()) {
     if (same.length === 1) continue;
-    const ids = await Promise.all(same.map((p) => fileId(join(ctx.vaultRoot, p))));
+    const ids = same.every(visible)
+      ? await Promise.all(same.map((p) => fileId(join(ctx.vaultRoot, p))))
+      : same.map(() => undefined);
     for (const p of respellings(same, ids)) out.add(p);
   }
   return out;
