@@ -1,3 +1,4 @@
+import { isAbsolute, resolve, sep } from 'node:path';
 import { type AuditFile, type AuditRecord, classifyError } from './audit.js';
 import type { ServerContext } from './context.js';
 import type { Logger } from './log.js';
@@ -31,6 +32,7 @@ import { SearchInput, search } from './tools/search.js';
 import { UndoWriteInput, undoSession, undoWrite } from './tools/undo_write.js';
 import { UpdateTaskInput, updateTask } from './tools/update_task.js';
 import { VaultStatsInput, vaultStats } from './tools/vault_stats.js';
+import { vaultRelative } from './vault-path.js';
 
 export type ToolResult = {
   content: { type: 'text'; text: string }[];
@@ -150,6 +152,25 @@ function restoreHint(ctx: ServerContext): string {
 }
 
 /**
+ * A write tool's arguments with absolute paths into the vault made relative.
+ * The index and the journal name notes that way, so an absolute path would be
+ * added as a second note. Paths outside the vault are left to be refused.
+ */
+function vaultRelativeArgs(vaultRoot: string, args: unknown): unknown {
+  if (typeof args !== 'object' || args === null) return args;
+  const out: Record<string, unknown> = { ...args };
+  for (const key of ['path', 'from', 'to']) {
+    const value = out[key];
+    if (typeof value !== 'string' || !isAbsolute(value)) continue;
+    const abs = resolve(value);
+    if (abs.startsWith(vaultRoot.endsWith(sep) ? vaultRoot : vaultRoot + sep)) {
+      out[key] = vaultRelative(vaultRoot, abs);
+    }
+  }
+  return out;
+}
+
+/**
  * Route a tool call to its handler, logging the outcome. Returns an MCP tool
  * result; failures are converted to `{ isError: true }` (never thrown) so the
  * transport stays alive, and are logged at `error` with a stack.
@@ -196,7 +217,8 @@ export async function dispatch(
   const seqBefore = ctx.journal?.lastSeq ?? 0;
   const ts = new Date().toISOString();
   try {
-    const { audit: detail, ...ran } = await run(ctx, name, args);
+    const input = WRITE_TOOLS.has(name) ? vaultRelativeArgs(ctx.vaultRoot, args) : args;
+    const { audit: detail, ...ran } = await run(ctx, name, input);
     // History off because of a symlink (SHA-575): every write says so.
     const result =
       ctx.historyOffReason !== undefined &&

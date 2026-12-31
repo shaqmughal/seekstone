@@ -200,6 +200,10 @@ describe('scope globs and spelling', () => {
     // `\\W` keeps its meaning when the glob is folded, and `!` in a name is just a name.
     ['!\\W*/**', 'Open/x.md'],
     ['Vol!./*.md', 'Vol!./a.md'],
+    // A character class keeps its meaning too.
+    ['Notes/[[:upper:]]*/!(Private)/**', 'Notes/Zebra/Open/a.md'],
+    ['Notes/[Z-_]*/!(Private)/**', 'Notes/Zebra/Open/a.md'],
+    ['Notes/[A-Z]*/!(Private)/**', 'Notes/Zebra/Open/a.md'],
   ])('%s still shows %s', (globs, path) => expect(isReadable(read(globs), path)).toBe(true));
 
   it('an allow-list keeps its exact spelling', () => {
@@ -288,6 +292,44 @@ it('lists and undoes a write made by absolute path under a read scope', async ()
   expect((await dispatch(ctx, 'undo_write', {}, quiet)).isError).toBeFalsy();
   expect(await readFile(at('Open/a.md'), 'utf8')).toBe('# A\n');
   expect(await readFile(at('Open/b.md'), 'utf8')).toContain('kept');
+});
+
+describe.each([
+  ['no scope', {}],
+  ['a read scope', { SEEKSTONE_READ_PATHS: 'Open/**' }],
+  ['a write scope', { SEEKSTONE_WRITE_PATHS: 'Open/**' }],
+])('writes by absolute path with %s', (_, env) => {
+  it('update the index under the vault-relative name', async () => {
+    await put('Open/link.md', '[[a#New]]\n');
+    const ctx = await ctxFor(parseWritePolicy(env));
+    const names = [...ctx.notes.keys()].sort();
+    const ok = async (tool: string, args: Record<string, unknown>) =>
+      expect((await dispatch(ctx, tool, args, quiet)).isError, tool).toBeFalsy();
+    const path = at('Open/a.md');
+    await ok('create_note', { path, content: '# New\n', overwrite: true });
+    await ok('append_note', { path, content: 'more' });
+    expect([...ctx.notes.keys()].sort()).toEqual(names);
+    expect(ctx.journal?.since(0).map((e) => e.files[0]?.path)).toEqual(['Open/a.md', 'Open/a.md']);
+    await ok('rename_heading', { path, oldHeading: 'New', newHeading: 'Newer' });
+    expect(await readFile(at('Open/link.md'), 'utf8')).toBe('[[a#Newer]]\n');
+    await ok('move_note', { from: path, to: at('Open/c.md') });
+    expect(ctx.notes.has('Open/c.md')).toBe(true);
+    await ok('delete_note', { path: at('Open/c.md') });
+    await ok('delete_note', { path: at('Open/link.md') });
+    expect([...ctx.notes.keys()].sort()).toEqual(names.filter((n) => !n.startsWith('Open/')));
+  });
+
+  it('still refuse a path outside the vault', async () => {
+    const ctx = await ctxFor(parseWritePolicy(env));
+    const res = await dispatch(
+      ctx,
+      'create_note',
+      { path: `${vault}-other/x.md`, content: 'x' },
+      quiet,
+    );
+    expect(res.isError).toBe(true);
+    expect(existsSync(`${vault}-other`)).toBe(false);
+  });
 });
 
 it('does not warn about files the write scope excludes in another case', async () => {

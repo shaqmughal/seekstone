@@ -201,4 +201,24 @@ describe('undo under a read scope', () => {
     expect(existsSync(at('B.md'))).toBe(false);
     expect(await readFile(at('.trash/A.md'), 'utf8')).toBe('# A\n');
   });
+
+  it('treats a short name for .trash/ in the journal as .trash/', async () => {
+    const { diskSpelling: disk } =
+      await vi.importActual<typeof import('./spelling.js')>('./spelling.js');
+    vi.mocked(diskSpelling).mockImplementation((root, abs) =>
+      disk(root, abs)?.replace(/^TRASH~1(?=\/)/, '.trash'),
+    );
+    // Stands in for a Windows short name: a folder the mock reports as .trash.
+    await mkdir(at('TRASH~1'));
+    await writeFile(at('TRASH~1/s.md'), MARK, 'utf8');
+    const before = await open(PERMISSIVE_POLICY);
+    const moved = await call(before, 'move_note', { from: 'TRASH~1/s.md', to: 'S.md' });
+    expect(moved.isError).toBe(false);
+    const ctx = await open(PERMISSIVE_POLICY);
+    ctx.policy = SCOPED;
+    const undone = await call(ctx, 'undo_write', {});
+    expect(undone.isError).toBe(false);
+    expect(undone.text).not.toContain(contentHash(MARK));
+    expect([...ctx.notes.keys()].filter((k) => k.includes('TRASH'))).toEqual([]);
+  });
 });

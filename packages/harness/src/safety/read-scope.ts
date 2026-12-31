@@ -183,6 +183,10 @@ export async function runReadScopeCheck(
     // can wander off and index something else).
     await mkdir(join(copyRoot, '.obsidian'), { recursive: true });
     const visible = await firstVisibleNote(copyRoot);
+    // The copy keeps links, so a linked folder here would lead out of it.
+    for (const file of HIDDEN_FILES) {
+      await rm(join(copyRoot, file.split('/', 1)[0] as string), { recursive: true, force: true });
+    }
     for (const file of HIDDEN_FILES) {
       await mkdir(join(copyRoot, file, '..'), { recursive: true });
       await writeFile(join(copyRoot, file), sentinelNote(visible), 'utf8');

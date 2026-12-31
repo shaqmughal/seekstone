@@ -7,7 +7,7 @@ import type { ServerContext } from '../context.js';
 import { addNoteBacklinks, removeNoteBacklinks, restoreInboundRefs } from '../index/backlinks.js';
 import { buildDoc, removeDoc, upsertDoc } from '../index/doc.js';
 import { isVoid, type JournalEntry } from '../journal.js';
-import { assertWritable, canWrite, reservedFolder } from '../policy.js';
+import { assertWritable, canWrite, reservedOnDisk } from '../policy.js';
 import { isVisible, keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
 import { planSessionUndo, respellings, spellingKey, type UndoPlan } from './undo-plan.js';
 
@@ -113,7 +113,7 @@ export async function undoWrite(
   // Under a read scope they may hold a deleted note the scope hides, so results
   // name the path without a hash or size.
   const sealed = (path: string) =>
-    ctx.policy.readGlobs !== undefined && reservedFolder(path, ctx.vaultRoot) !== undefined;
+    ctx.policy.readGlobs !== undefined && reservedOnDisk(ctx.vaultRoot, path) !== undefined;
 
   // Current state vs. what the journal says the write left behind.
   const current = new Map<string, string | null>();
@@ -214,7 +214,7 @@ export async function undoWrite(
     const pre = preimages.get(f.path) as string;
     // A note put back into .trash/ stays out of the index, as the walker
     // and watcher leave it out.
-    if (f.path.endsWith('.md') && reservedFolder(f.path, ctx.vaultRoot) === undefined) {
+    if (f.path.endsWith('.md') && reservedOnDisk(ctx.vaultRoot, f.path) === undefined) {
       const key = await indexKey(ctx, open(f.path));
       // A note back under a key the index doesn't hold or park (the old name
       // of a move) takes its inbound refs from the linking notes' text.

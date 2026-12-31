@@ -114,16 +114,25 @@ export function splitGlobSet(globs: string[]): { include: string[]; exclude: str
 type Matcher = (p: string, onDisk?: boolean) => boolean;
 const matchers = new WeakMap<string[], Matcher>();
 
-const compile = (glob: string | string[]) =>
+const compile = (glob: string | string[], nocase = false) =>
   // dot:true so notes under dot-folders still match `**` patterns.
-  picomatch(glob, { dot: true });
+  picomatch(glob, { dot: true, nocase });
 
-/** Fold a glob's text but not its negated classes: `\W` and `\w` are opposites. */
-const foldGlob = (glob: string): string =>
-  glob
-    .split(/(\\[DWSB])/)
-    .map((part, i) => (i % 2 === 1 ? part : foldSpelling(part)))
-    .join('');
+/**
+ * A matcher for folded paths. Folding a character class would change what it
+ * means (`\W`, `[[:upper:]]`) or break it (`[Z-_]`), so those stay as written
+ * and match in any case.
+ */
+const compileFolded = (globs: string[]) =>
+  compile(
+    globs.map((glob) =>
+      glob
+        .split(/(\\[DWSB]|(?<!\\)\[\^?\]?(?:\\.|\[:\w+:\]|[^\]\\])*\])/)
+        .map((part, i) => (i % 2 === 1 ? part : foldSpelling(part)))
+        .join(''),
+    ),
+    true,
+  );
 
 /** Glob syntax that matches what something is not: `!(a)`, `[^a]`, `(?!a)`, `(?<!a)`. */
 const NEGATION = /!\(|\[\^|\(\?<?!/;
@@ -139,7 +148,7 @@ const NEGATION = /!\(|\[\^|\(\?<?!/;
  */
 function includeMatcher(glob: string): Matcher {
   const exact = compile(glob);
-  const folded = NEGATION.test(glob) ? compile(foldGlob(glob)) : undefined;
+  const folded = NEGATION.test(glob) ? compileFolded([glob]) : undefined;
   const base = picomatch.scan(glob).base.split('/').filter(Boolean);
   const foldedBase = foldSpelling(base.join('/'));
   return (path, onDisk = false) => {
@@ -164,7 +173,7 @@ function matcherFor(globs: string[]): Matcher {
     const { include, exclude } = splitGlobSet(globs);
     const includes = include.map(includeMatcher);
     const excluded = compile(exclude);
-    const excludedFolded = compile(exclude.map(foldGlob));
+    const excludedFolded = compileFolded(exclude);
     m = (p, onDisk) =>
       includes.some((inc) => inc(p, onDisk)) &&
       (exclude.length === 0 || !(excluded(p) || foldedForms(p).some((f) => excludedFolded(f))));
@@ -227,6 +236,17 @@ export function reservedFolder(inputPath: string, vaultRoot?: string): ReservedF
     .replace(/:.*$/, '')
     .replace(/[. ]+$/, '');
   return RESERVED_FOLDERS.find((f) => f === first);
+}
+
+/**
+ * `reservedFolder` for a journaled path, which may use a Windows short name
+ * (`TRASH~1`). Only the disk can expand one.
+ */
+export function reservedOnDisk(vaultRoot: string, path: string): ReservedFolder | undefined {
+  const folder = reservedFolder(path, vaultRoot);
+  if (folder !== undefined || !path.includes('~')) return folder;
+  const spelling = diskSpelling(vaultRoot, resolve(vaultRoot, path));
+  return spelling === undefined ? undefined : reservedFolder(spelling);
 }
 
 /**
