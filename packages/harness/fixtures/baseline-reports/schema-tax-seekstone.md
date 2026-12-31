@@ -4,7 +4,7 @@ What a client can load into context when a session starts, before any tool is ca
 
 | Mode | Tools | Tool list | Tokens (approx) | Instructions | Prompts | Resources |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Read-write (default) | 26 | 25.9 KB | 5,842 | none | none | none |
+| Read-write (default) | 26 | 26.0 KB | 5,852 | none | none | none |
 | Read-only (`SEEKSTONE_READ_ONLY=1`) | 15 | 14.8 KB | 3,361 | none | none | none |
 
 ## Per tool — Read-write (default)
@@ -19,11 +19,11 @@ Most expensive first.
 | `patch_note` | 1,572 | 342 | 5.8% |
 | `list_tasks` | 1,356 | 324 | 5.5% |
 | `replace_in_note` | 1,333 | 287 | 4.9% |
-| `read_note` | 1,223 | 273 | 4.7% |
+| `read_note` | 1,223 | 273 | 4.6% |
 | `search` | 1,185 | 265 | 4.5% |
 | `update_task` | 1,150 | 259 | 4.4% |
+| `undo_write` | 1,120 | 253 | 4.3% |
 | `rename_heading` | 1,104 | 243 | 4.1% |
-| `undo_write` | 1,077 | 243 | 4.1% |
 | `move_note` | 1,104 | 230 | 3.9% |
 | `append_periodic_note` | 1,017 | 225 | 3.8% |
 | `create_note` | 959 | 210 | 3.6% |
@@ -37,7 +37,7 @@ Most expensive first.
 | `outline_note` | 732 | 145 | 2.5% |
 | `append_note` | 630 | 139 | 2.4% |
 | `list_notes` | 510 | 113 | 1.9% |
-| `get_links` | 420 | 91 | 1.6% |
+| `get_links` | 420 | 91 | 1.5% |
 | `vault_stats` | 338 | 80 | 1.4% |
 
 ## Per tool — Read-only (`SEEKSTONE_READ_ONLY=1`)

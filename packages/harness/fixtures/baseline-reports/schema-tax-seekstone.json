@@ -7,8 +7,8 @@
     {
       "mode": "read-write",
       "toolCount": 26,
-      "totalBytes": 26551,
-      "totalTokens": 5842,
+      "totalBytes": 26594,
+      "totalTokens": 5852,
       "instructionsBytes": 0,
       "instructionsTokens": 0,
       "prompts": {
@@ -73,13 +73,13 @@
           "tokens": 259
         },
         {
-          "name": "rename_heading",
-          "bytes": 1104,
-          "tokens": 243
+          "name": "undo_write",
+          "bytes": 1120,
+          "tokens": 253
         },
         {
-          "name": "undo_write",
-          "bytes": 1077,
+          "name": "rename_heading",
+          "bytes": 1104,
           "tokens": 243
         },
         {

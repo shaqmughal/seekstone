@@ -807,7 +807,7 @@ export const ALL_TOOLS = [
         session: {
           type: 'string',
           description:
-            'Revert every write from one server session: current, last (the previous one), or an id from list_writes.',
+            'Preview only for now (needs dryRun: true): revert every write from one server session: current, last (the previous one), or an id from list_writes.',
         },
         dryRun: {
           type: 'boolean',

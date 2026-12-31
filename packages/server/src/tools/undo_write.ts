@@ -1,5 +1,5 @@
 import { lstat, mkdir, readFile, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { atomicWrite } from '../atomic-write.js';
 import { contentHash } from '../content-hash.js';
@@ -8,7 +8,13 @@ import { addNoteBacklinks, removeNoteBacklinks, restoreInboundRefs } from '../in
 import { buildDoc, removeDoc, upsertDoc } from '../index/doc.js';
 import { isVoid, type JournalEntry } from '../journal.js';
 import { assertWritable, isReadable, isWritable, reservedFolder } from '../policy.js';
-import { containVaultPath, keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
+import {
+  containVaultPath,
+  foldPath,
+  keyOnDisk,
+  resolveVaultPath,
+  vaultRelative,
+} from '../vault-path.js';
 import { planSessionUndo, type UndoPlan } from './undo-plan.js';
 
 export const UndoWriteInput = z.object({
@@ -33,7 +39,7 @@ export const UndoWriteInput = z.object({
     .regex(/^(current|last|[0-9a-f]{8})$/)
     .optional()
     .describe(
-      'Revert every write from one server session: current, last (the previous one), or an id from list_writes.',
+      'Preview only for now (needs dryRun: true): revert every write from one server session: current, last (the previous one), or an id from list_writes.',
     ),
   dryRun: z
     .boolean()
@@ -78,6 +84,10 @@ export async function undoWrite(
   rawInput: UndoWriteInput,
 ): Promise<UndoWriteResult> {
   const input = UndoWriteInput.parse(rawInput);
+  // Without this, a caller's session would be ignored and the newest write undone.
+  if (input.session !== undefined) {
+    throw new Error('undoWrite reverts one write: use undoSession for a session.');
+  }
   if (input.dryRun) throw new Error('dryRun previews a session undo: pass session with it.');
   const journal = await openJournal(ctx);
 
@@ -267,22 +277,57 @@ export async function undoSession(
   const current = new Map<string, string | null>();
   await Promise.all(
     [...paths].map(async (p) => {
-      const text = await readFile(resolveVaultPath(ctx, p), 'utf8').catch((err) => {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
-        throw err;
-      });
-      current.set(p, text === null ? null : contentHash(text));
+      try {
+        current.set(p, contentHash(await readFile(resolveVaultPath(ctx, p), 'utf8')));
+      } catch (err) {
+        // ENOTDIR: a folder on the way is a file now, so the note is gone too.
+        const { code } = err as NodeJS.ErrnoException;
+        current.set(p, code === 'ENOENT' || code === 'ENOTDIR' ? null : UNREADABLE);
+      }
     }),
+  );
+  const respelled = await respelledPaths(
+    ctx,
+    new Set(entries.flatMap((e) => e.files.map((f) => f.path))),
   );
   const plan = planSessionUndo(entries, {
     currentHash: (p) => current.get(p) ?? null,
     hasPreimage: (h) => journal.hasPreimage(h),
+    respelled: (p) => respelled.has(p),
     visible,
     writable: (p) => isWritable(ctx.policy, p),
   });
   const client = entries.findLast((e) => listed(e) && typeof e.client === 'string')?.client ?? null;
   const writes = entries.filter(listed).length;
   return { session: id, client, writes, ...plan };
+}
+
+/** Matches no hash, so a path that can't be read is planned as changed. */
+const UNREADABLE = 'unreadable';
+
+/**
+ * Paths that may be one file under two spellings (`Foo.md` and `foo.md`, or two
+ * Unicode forms). Two spellings are two files when the disk shows them apart:
+ * only one is there, or both are with different identities. When none is there,
+ * nothing can tell.
+ */
+async function respelledPaths(ctx: ServerContext, paths: Set<string>): Promise<Set<string>> {
+  const spellings = new Map<string, string[]>();
+  for (const p of paths) {
+    const key = foldPath(p);
+    const same = spellings.get(key);
+    if (same === undefined) spellings.set(key, [p]);
+    else same.push(p);
+  }
+  const out = new Set<string>();
+  for (const same of spellings.values()) {
+    if (same.length === 1) continue;
+    const ids = await Promise.all(same.map((p) => fileId(join(ctx.vaultRoot, p))));
+    const there = ids.filter((id) => id !== undefined);
+    if (there.length > 0 && new Set(there).size === there.length) continue;
+    for (const p of same) out.add(p);
+  }
+  return out;
 }
 
 /** The journal, refreshed with what other server processes wrote; throws when off. */

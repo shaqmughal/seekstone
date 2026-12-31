@@ -1,4 +1,5 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -13,6 +14,7 @@ import { appendNote as append } from './append_note.js';
 import { createNote } from './create_note.js';
 import { deleteNote } from './delete_note.js';
 import { moveNote } from './move_note.js';
+import { undoWrite } from './undo_write.js';
 
 // SHA-655 (part B1): undo_write({ session, dryRun: true }) previews a session undo.
 const log = createLogger({ env: { SEEKSTONE_LOG_LEVEL: 'error' }, stderr: () => {} });
@@ -220,4 +222,161 @@ it("doesn't name or count a session's hidden writes", async () => {
   expect(await preview()).toMatchObject({ writes: 1 });
   expect((await undo({ session: 'last', dryRun: true }))?.text).toContain('No earlier session');
   expect((await undo({ session: 'bbbbbbbb', dryRun: true }))?.text).toContain('not found');
+});
+
+// One file can be journaled under two spellings where the disk folds case or
+// Unicode form. Its chain is then split, so neither half says what to restore.
+it.each([
+  ['case', 'Foo.md', 'foo.md'],
+  ['folder case', 'Dir/x.md', 'dir/x.md'],
+  ['Unicode form', 'Caf\u00e9.md', 'Cafe\u0301.md'],
+])('never restores one file written under two spellings (%s)', async (_, first, second) => {
+  await createNote(ctx, { path: first, content: 'one' });
+  const folds = existsSync(at(second));
+  if (folds) await append(ctx, { path: second, content: 'two' });
+  else await createNote(ctx, { path: second, content: 'two' });
+  await append(ctx, { path: 'B.md', content: 'more' });
+  const plan = await preview();
+  // Two real files on a disk that keeps them apart are planned as two.
+  expect(plan.restore).toEqual(
+    folds
+      ? [{ path: 'B.md', to: 'previous' }]
+      : [first, second, 'B.md'].map((path) => ({
+          path,
+          to: path === 'B.md' ? 'previous' : 'absent',
+        })),
+  );
+  expect(plan.skipped).toEqual(
+    folds ? [first, second].map((path) => ({ paths: [path], reason: 'chain_broken' })) : [],
+  );
+});
+
+it('never restores two spellings when neither is on disk any more', async () => {
+  await createNote(ctx, { path: 'Foo.md', content: 'one' });
+  if (existsSync(at('foo.md'))) await append(ctx, { path: 'foo.md', content: 'two' });
+  else await createNote(ctx, { path: 'foo.md', content: 'two' });
+  for (const path of ['foo.md', 'Foo.md']) {
+    if (existsSync(at(path))) await deleteNote(ctx, { path });
+  }
+  const plan = await preview();
+  expect(plan.restore).toEqual([]);
+  expect(plan.skipped).toEqual([
+    { paths: ['Foo.md'], reason: 'chain_broken' },
+    { paths: ['foo.md'], reason: 'chain_broken' },
+  ]);
+});
+
+it('refuses a session in undoWrite, which would undo the newest write instead', async () => {
+  await append(ctx, { path: 'A.md', content: 'one' });
+  const before = await snapshot();
+  await expect(undoWrite(ctx, { session: 'bbbbbbbb' })).rejects.toThrow('undoSession');
+  expect(await snapshot()).toEqual(before);
+});
+
+it('reports trimmed history when only a voided row of the session is left', async () => {
+  await append(ctx, { path: 'A.md', content: 'one' });
+  await append(ctx, { path: 'B.md', content: 'two' });
+  await ctx.journal?.voidEntry(2);
+  await append(await open('bbbbbbbb', 1e9, 2), { path: 'L.md', content: 'other' });
+  expect(await preview()).toEqual({
+    session: 'aaaaaaaa',
+    client: null,
+    writes: 0,
+    reason: 'history_trimmed',
+    restore: [],
+    skipped: [],
+    notUndoable: [],
+  });
+});
+
+it('skips only the group of a path it cannot read', async () => {
+  await createNote(ctx, { path: 'D/N.md', content: 'n' });
+  await createNote(ctx, { path: 'Gone/N.md', content: 'n' });
+  await append(ctx, { path: 'B.md', content: 'more' });
+  await deleteNote(ctx, { path: 'A.md' });
+  // N.md becomes a folder; the folder Gone becomes a file. A folder where the
+  // session left nothing isn't "absent", so A.md must not be restored onto it.
+  await mkdir(at('A.md'));
+  await rm(at('D/N.md'));
+  await mkdir(at('D/N.md'));
+  await rm(at('Gone'), { recursive: true });
+  await writeFile(at('Gone'), 'a file now', 'utf8');
+  expect(await preview()).toMatchObject({
+    restore: [{ path: 'B.md', to: 'previous' }],
+    skipped: [
+      { paths: ['D/N.md'], reason: 'changed_since' },
+      { paths: ['Gone/N.md'], reason: 'changed_since' },
+      { paths: ['A.md'], reason: 'changed_since' },
+    ],
+  });
+});
+
+it('treats a path under a folder that became a file as absent', async () => {
+  await createNote(ctx, { path: 'Gone/N.md', content: 'n' });
+  await append(ctx, { path: 'Gone/N.md', content: 'more' });
+  await deleteNote(ctx, { path: 'Gone/N.md' });
+  await append(ctx, { path: 'B.md', content: 'more' });
+  await rename(at('Gone'), at('Kept'));
+  await writeFile(at('Gone'), 'a file now', 'utf8');
+  expect(await preview()).toMatchObject({
+    restore: [{ path: 'B.md', to: 'previous' }],
+    skipped: [],
+  });
+});
+
+it('leaves a move that also touched a hidden path out of the count and client', async () => {
+  const other = await open('bbbbbbbb');
+  await moveNote(other, { from: 'B.md', to: 'Secret/B.md' });
+  await append(ctx, { path: 'A.md', content: 'one' });
+  await moveNote(ctx, { from: 'L.md', to: 'Secret/L.md' });
+  ctx.policy = parseWritePolicy({ SEEKSTONE_READ_PATHS: '!Secret/**' });
+  // The visible half of the move is still reported, so the plan doesn't look complete.
+  expect(await preview()).toMatchObject({
+    writes: 1,
+    skipped: [{ paths: ['L.md'], reason: 'out_of_scope' }],
+  });
+  expect((await undo({ session: 'last', dryRun: true }))?.text).toContain('No earlier session');
+  expect((await undo({ session: 'bbbbbbbb', dryRun: true }))?.text).toContain('not found');
+});
+
+it('takes last as the newest of several earlier sessions, and names only a visible client', async () => {
+  const session = async (id: string, client: string, path: string) => {
+    const { journal, ...rest } = await open(id);
+    if (journal) journal.setClient(client);
+    await createNote({ ...rest, journal } as ServerContext, { path, content: id });
+  };
+  await session('bbbbbbbb', 'older', 'Old.md');
+  await session('cccccccc', 'newer', 'New.md');
+  await session('cccccccc', 'hidden', 'Secret/New.md');
+  ctx.policy = parseWritePolicy({ SEEKSTONE_READ_PATHS: '!Secret/**' });
+  expect(await preview('last')).toMatchObject({ session: 'cccccccc', client: 'newer', writes: 1 });
+});
+
+it('returns compact JSON and no audit record', async () => {
+  await append(ctx, { path: 'A.md', content: 'one' });
+  const records: unknown[] = [];
+  ctx.audit = { record: (rec: unknown) => records.push(rec) } as unknown as ServerContext['audit'];
+  const result = await dispatch(ctx, 'undo_write', { session: 'current', dryRun: true }, log);
+  const text = result.content[0]?.text ?? '';
+  expect(text).toBe(JSON.stringify(JSON.parse(text)));
+  expect(records).toEqual([]);
+  // The recorder works: a refused call is still audited.
+  await undo({ session: 'current' });
+  expect(records).toHaveLength(1);
+});
+
+it('plans a case-only rename only where the disk keeps the two names apart', async () => {
+  const folds = existsSync(at('a.md'));
+  await moveNote(ctx, { from: 'A.md', to: 'a.md', rewriteLinks: false, overwrite: folds });
+  const plan = await preview();
+  if (folds) {
+    expect(plan.restore).toEqual([]);
+    expect(plan.skipped).toEqual([{ paths: ['A.md', 'a.md'], reason: 'chain_broken' }]);
+  } else {
+    expect(plan.skipped).toEqual([]);
+    expect(plan.restore).toEqual([
+      { path: 'A.md', to: 'previous' },
+      { path: 'a.md', to: 'absent' },
+    ]);
+  }
 });

@@ -23,6 +23,11 @@ export interface PlanIO {
   /** Hash on disk now; null when absent. */
   currentHash(path: string): string | null;
   hasPreimage(hash: string): boolean;
+  /**
+   * The session also wrote this path under another spelling of what may be the
+   * same file. Its chain is then split in two, so neither half can be trusted.
+   */
+  respelled?(path: string): boolean;
   visible(path: string): boolean;
   writable(path: string): boolean;
 }
@@ -74,8 +79,7 @@ export function planSessionUndo(unsorted: readonly JournalEntry[], io: PlanIO): 
   // Without the session's first row, a path's earliest remaining pre-image may
   // be one the session wrote, and paths only in the dropped rows are missing.
   // A voided first row keeps the mark but has no files.
-  const first = entries.find((e) => e.files.length > 0 || e.sessionStart === true);
-  const truncated = first !== undefined && first.sessionStart !== true;
+  const truncated = entries[0] !== undefined && entries[0].sessionStart !== true;
   const plan: UndoPlan = truncated
     ? { reason: 'history_trimmed', restore: [], skipped: [], notUndoable: [] }
     : { restore: [], skipped: [], notUndoable: [] };
@@ -90,7 +94,7 @@ export function planSessionUndo(unsorted: readonly JournalEntry[], io: PlanIO): 
     });
     if (shown.length < paths.length || !paths.every((p) => io.writable(p))) {
       if (shown.length > 0) plan.skipped.push({ paths: shown, reason: 'out_of_scope' });
-    } else if (paths.some((p) => at(p).broken)) {
+    } else if (paths.some((p) => at(p).broken || io.respelled?.(p) === true)) {
       plan.skipped.push({ paths, reason: 'chain_broken' });
     } else if (truncated) {
       plan.notUndoable.push({ paths, seqs: [] });
