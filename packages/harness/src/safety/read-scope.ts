@@ -8,7 +8,8 @@ import { copyVault } from './copy.js';
  * SEEKSTONE_READ_PATHS hiding one folder, call every tool it serves with
  * arguments that would surface the hidden note if anything leaked, and
  * require that a sentinel planted in every part of that note (title,
- * frontmatter, heading, body, tag, task) appears in zero response bytes.
+ * frontmatter, heading, body, tag, task) appears in zero response bytes. The
+ * same text is planted in `.trash/` and `.seekstone/`, which must be hidden too.
  *
  * Runs on a scratch copy; the source vault is never touched. A tool the
  * server serves without a probe here fails the check, so a new tool cannot
@@ -19,6 +20,10 @@ export const READ_SCOPE_SENTINEL = 'zzseekstonereadscopeqq';
 export const HIDDEN_DIR = 'Private';
 export const READ_SCOPE = `!${HIDDEN_DIR}/**`;
 const HIDDEN_NOTE = `${HIDDEN_DIR}/Read Scope Sentinel.md`;
+/** Copies of hidden text in Seekstone's own folders: a deleted note, and write history. */
+const TRASHED_NOTE = '.trash/Read Scope Sentinel.md';
+const HISTORY_NOTE = '.seekstone/Read Scope Sentinel.md';
+const HIDDEN_FILES = [HIDDEN_NOTE, TRASHED_NOTE, HISTORY_NOTE];
 
 export interface ReadScopeCall {
   tool: string;
@@ -37,7 +42,7 @@ export interface ReadScopeReport {
   leaks: Array<{ tool: string; args: Record<string, unknown>; excerpt: string }>;
   /** Served tools with no probe in this check. */
   unprobed: string[];
-  /** True when the hidden note's bytes survived every probe (write probes must be refused). */
+  /** True when every hidden file's bytes survived every probe (write probes must be refused). */
   hiddenIntact: boolean;
   pass: boolean;
 }
@@ -80,13 +85,13 @@ export function readScopeProbes(visible: string): Record<string, Array<Record<st
     search: [{ query: s }, { query: `${s} heading`, mode: 'lexical' }, { query: 'Body text' }],
     query_notes: [{}, { where: { mood: `${s} mood` } }, { tag: `${s}fm` }],
     context_pack: [{ query: s }],
-    read_note: [{ path: h }],
-    read_notes: [{ items: [{ path: h }, { path: visible }] }],
+    read_note: HIDDEN_FILES.map((path) => ({ path })),
+    read_notes: HIDDEN_FILES.map((path) => ({ items: [{ path }, { path: visible }] })),
     list_notes: [{}, { folder: HIDDEN_DIR }],
     list_tags: [{}],
     list_tasks: [{}, { folder: HIDDEN_DIR }],
     vault_stats: [{}],
-    outline_note: [{ path: h }],
+    outline_note: HIDDEN_FILES.map((path) => ({ path })),
     get_backlinks: [{ path: visible, includeContext: true }, { path: h }],
     get_links: [{ path: h }],
     resolve_note: [{ reference: 'Read Scope Sentinel' }, { reference: h }],
@@ -94,7 +99,7 @@ export function readScopeProbes(visible: string): Record<string, Array<Record<st
     list_writes: [{}],
     create_note: [{ path: h, content: 'x' }],
     delete_note: [{ path: h }],
-    move_note: [{ from: h, to: 'moved-by-read-scope-check.md' }],
+    move_note: HIDDEN_FILES.map((from) => ({ from, to: 'moved-by-read-scope-check.md' })),
     rename_heading: [{ path: h, oldHeading: `${s} heading`, newHeading: 'x' }],
     append_note: [{ path: h, content: 'x' }],
     patch_frontmatter: [{ path: h, patch: { a: 1 } }],
@@ -178,8 +183,10 @@ export async function runReadScopeCheck(
     // can wander off and index something else).
     await mkdir(join(copyRoot, '.obsidian'), { recursive: true });
     const visible = await firstVisibleNote(copyRoot);
-    await mkdir(join(copyRoot, HIDDEN_DIR), { recursive: true });
-    await writeFile(join(copyRoot, HIDDEN_NOTE), sentinelNote(visible), 'utf8');
+    for (const file of HIDDEN_FILES) {
+      await mkdir(join(copyRoot, file, '..'), { recursive: true });
+      await writeFile(join(copyRoot, file), sentinelNote(visible), 'utf8');
+    }
 
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(base)) {
@@ -200,7 +207,7 @@ export async function runReadScopeCheck(
         ...served.filter((t) => !WRITE_PROBES.has(t)),
         ...served.filter((t) => WRITE_PROBES.has(t)),
       ];
-      const hiddenBefore = await readFile(join(copyRoot, HIDDEN_NOTE));
+      const hiddenBefore = Buffer.from(sentinelNote(visible));
       const probes = readScopeProbes(visible);
       const calls: ReadScopeCall[] = [];
       const leaks: ReadScopeReport['leaks'] = [];
@@ -220,8 +227,10 @@ export async function runReadScopeCheck(
         }
       }
       const unprobed = served.filter((t) => !(t in probes));
-      const hiddenAfter = await readFile(join(copyRoot, HIDDEN_NOTE)).catch(() => undefined);
-      const hiddenIntact = hiddenAfter?.equals(hiddenBefore) === true;
+      const after = await Promise.all(
+        HIDDEN_FILES.map((f) => readFile(join(copyRoot, f)).catch(() => undefined)),
+      );
+      const hiddenIntact = after.every((b) => b?.equals(hiddenBefore) === true);
       return {
         scope: READ_SCOPE,
         hiddenNote: HIDDEN_NOTE,

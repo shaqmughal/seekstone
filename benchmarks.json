@@ -29,8 +29,8 @@
     "method": "Tool list as served over MCP stdio (tools/list, all pages), each tool compact-JSON serialized; totalBytes/totalTokens cover the whole tools array, perTool covers each tool on its own (per-tool tokens do not sum exactly to the total). prompts/list, resources/list and resources/templates/list are measured the same way when the server advertises them. Tokens: tiktoken cl100k_base.",
     "readWrite": {
       "toolCount": 26,
-      "bytes": 26594,
-      "tokens": 5852,
+      "bytes": 26576,
+      "tokens": 5848,
       "instructionsBytes": 0,
       "prompts": {
         "count": 0,
@@ -104,13 +104,13 @@
       ]
     },
     "readOnlySaving": {
-      "tokens": 2491,
+      "tokens": 2487,
       "percent": 43
     },
     "provenance": {
       "report": "packages/harness/fixtures/baseline-reports/schema-tax-seekstone.json",
       "capture": "auto",
-      "commit": "e87acb30"
+      "commit": "2d43b11e"
     }
   },
   "guarantees": {

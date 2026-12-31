@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { ServerContext } from '../context.js';
 import type { JournalListOptions, JournalListRow } from '../journal.js';
-import { isReadable } from '../policy.js';
+import { isVisible } from '../vault-path.js';
 
 export const ListWritesInput = z.object({
   limit: z
@@ -39,6 +39,6 @@ export function listWrites(ctx: ServerContext, rawInput: ListWritesInput): ListW
     opts.session = input.session === 'current' ? ctx.journal.session : input.session;
   }
   // Entries that touched a path outside SEEKSTONE_READ_PATHS stay hidden (SHA-291 D3).
-  if (ctx.policy.readGlobs) opts.visible = (p) => isReadable(ctx.policy, p);
+  if (ctx.policy.readGlobs) opts.visible = (p) => isVisible(ctx, p);
   return ctx.journal.list(opts);
 }

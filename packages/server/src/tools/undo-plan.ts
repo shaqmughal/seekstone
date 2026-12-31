@@ -1,4 +1,5 @@
 import type { JournalEntry } from '../journal.js';
+import { foldSpelling } from '../spelling.js';
 
 /**
  * The session undo plan (SHA-491 D2, D3): which paths an undo of one
@@ -118,18 +119,12 @@ export function planSessionUndo(unsorted: readonly JournalEntry[], io: PlanIO): 
 }
 
 /**
- * A key two paths share when some disk may take them for one file. Wider than
- * `foldPath`: APFS also folds `ß` to `ss`, a final sigma and ligatures, and
- * Windows drops dots and spaces at the end of a name. Too wide is safe here,
- * because `respellings` asks the disk.
+ * A key two paths share when some disk may take them for one file, including
+ * names Windows opens without their trailing dots and spaces. Too wide is safe
+ * here, because `respellings` asks the disk.
  */
 export const spellingKey = (path: string): string =>
-  path
-    .normalize('NFD')
-    .toLowerCase()
-    .toUpperCase()
-    .normalize('NFC')
-    .replace(/[. ]+(?=\/|$)/g, '');
+  foldSpelling(path).replace(/[. ]+(?=\/|$)/g, '');
 
 /**
  * Which of `paths` (one `spellingKey`) may be the same file as another of

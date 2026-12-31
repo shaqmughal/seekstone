@@ -60,6 +60,8 @@ export interface WalkOptions {
   include?: string[];
   /** Extra vault-relative globs to skip, on top of the built-in ignore list. */
   exclude?: string[];
+  /** Drop a matched file unless this returns true for its relPath. */
+  keep?: (relPath: string) => boolean;
 }
 
 export async function walkVault(vaultRoot: string, opts: WalkOptions = {}): Promise<FileEntry[]> {
@@ -84,6 +86,7 @@ export async function walkVault(vaultRoot: string, opts: WalkOptions = {}): Prom
     // Index keys are forward-slash vault-relative paths on every platform —
     // the watcher, wikilink resolution, and MCP tool inputs all assume `/`.
     const relPath = relative(vaultRoot, absPath).split(sep).join('/');
+    if (opts.keep && !opts.keep(relPath)) continue;
     const topDir = relPath.split('/')[0] ?? '';
     entries.push({
       absPath,

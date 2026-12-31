@@ -183,7 +183,9 @@ destination the same way.
 (Obsidian-compatible; restore by moving it back) instead of unlinking it, and
 reports where it went. `permanent: true` is the explicit opt-out. `move_note`
 accepts a source inside `.trash/` so the note can be moved back, even though
-`.trash/` is otherwise closed to write tools (see §8). `undo_write` can undo
+`.trash/` is otherwise closed to write tools (see §8). With
+`SEEKSTONE_READ_PATHS` set, `move_note` can't restore from `.trash/`; use
+`undo_write`. `undo_write` can undo
 that restore, which puts the note back in `.trash/`.
 
 `.trash/` must be a real folder in the vault: if it is a symlink, a
@@ -270,6 +272,9 @@ Only the first path segment counts, so `notes/.trash/x.md` stays writable.
 `move_note` checks both ends, with one exception: its source may be inside
 `.trash/`, because moving a deleted note back out is how it is restored. Its
 destination may not be in `.trash/`, and neither end may be in `.seekstone/`.
+With `SEEKSTONE_READ_PATHS` set the exception is off, because the deleted note
+may come from a folder the scope hides. `undo_write` still restores it while its
+history is kept.
 `delete_note`'s own move into `.trash/` is internal and skips the check.
 `undo_write` may write into `.trash/` when the path comes from the journal
 entry it is undoing, so undoing a restore puts the note back in `.trash/`. The
@@ -280,6 +285,29 @@ written; because no path that goes through a symlink is written (§2), a link
 can't lead a write into `.seekstone/` or `.trash/`, or past the
 `SEEKSTONE_WRITE_PATHS` and `SEEKSTONE_READ_PATHS` globs. Those refusals are
 audited as `policy_denied` with `policy: "symlink"`.
+
+Write history follows the path a note had when it was written. If a note is
+later moved into an excluded folder, `undo_write` with `force` can still bring
+back its earlier text at the old, visible path. To rule that out, delete
+`.seekstone/history/` while no server is running, which also ends undo for every
+earlier write.
+
+Both scopes allow for disks that treat different spellings as one name, as
+macOS and Windows do. A `!` exclusion matches a path in any letter case or
+Unicode form, so `!Journal/**` also excludes `journal/`. On a disk where those
+are two folders, both are excluded. Other globs match the exact spelling. For a
+write, or a read of a path that isn't in the index, the scopes are checked again
+on the name the disk reports, which covers Windows short names such as
+`JOURNA~1`. There, the folders before a glob's first wildcard or brace may
+differ in case, so `journal/**` works for a folder stored as `Journal`. Later
+ones must match the disk: write `journal/**,inbox/**` instead of
+`{journal,inbox}/**` if the case differs. If the disk can't report a name, the
+path is refused. The reserved folders are matched in any spelling too.
+
+The reserved folders are also closed to reads by path. `.seekstone/` holds
+earlier text of every note, so no tool reads it. `.trash/` holds deleted notes
+from any folder, so no tool reads it while `SEEKSTONE_READ_PATHS` is set. Both
+answer like a missing file.
 
 `SEEKSTONE_READ_PATHS` hides everything outside its globs (a leading `!`
 excludes, so `!Journal/**` means everything except `Journal/`). Hidden files
@@ -292,10 +320,10 @@ one. A path is writable only if it is also readable; writes are checked before
 the path is resolved, so a refused write reveals nothing about what exists.
 Write-history entries that touched a hidden path are left out of `list_writes`
 and reported as not found by `undo_write` (they stay in the journal and come
-back if the scope is widened). A session undo preview never names a hidden path
-or counts such an entry, but if the entry also touched visible paths, it lists
-those as skipped with `out_of_scope`, so the plan doesn't look complete. Two
-consequences to know: moving a visible note does not rewrite links inside
+back if the scope is widened). Both go by the path as it was journaled. A session
+undo preview never names a path hidden that way or counts such an entry, but if
+the entry also touched visible paths, it lists those as skipped with
+`out_of_scope`, so the plan doesn't look complete. Two consequences to know: moving a visible note does not rewrite links inside
 hidden notes, since that would write to files the agent can't see, and a
 periodic-note template outside the scope is treated as missing (boot logs a
 warning for this and for write globs that reach outside the read scope).

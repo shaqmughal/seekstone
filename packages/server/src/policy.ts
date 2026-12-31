@@ -1,6 +1,8 @@
-import { posix, relative, resolve } from 'node:path';
+import { posix, relative, resolve, sep } from 'node:path';
+import type { WalkOptions } from '@seekstone/core/walk';
 import picomatch from 'picomatch';
 import { envFlag } from './env.js';
+import { diskSpelling, foldedForms, foldSpelling } from './spelling.js';
 import { crossesLink, symlinkWriteError } from './symlinks.js';
 
 /**
@@ -74,12 +76,13 @@ export function parseWritePolicy(env: Record<string, string | undefined>): Write
   return policy;
 }
 
-/** Normalize a vault-relative path for glob matching (Windows separators, ./). */
+/** Normalize a vault-relative path for glob matching (Windows separators, `./`, `a/../`). */
 function normalizeRel(relPath: string): string {
-  let p = relPath.replaceAll('\\', '/');
-  while (p.startsWith('./')) p = p.slice(2);
-  return p;
+  return posix.normalize(relPath.replaceAll('\\', '/'));
 }
+
+/** An absolute path can't be compared with vault-relative globs. */
+const ABSOLUTE = /^(?:[\\/]|[A-Za-z]:[\\/])/;
 
 /**
  * Split a glob list into include and exclude patterns. A leading `!` makes a
@@ -108,32 +111,86 @@ export function splitGlobSet(globs: string[]): { include: string[]; exclude: str
  * process. Keying by the array (not the policy object) keeps policies plain,
  * comparable data while still paying picomatch's compile cost only once.
  */
-const matchers = new WeakMap<string[], (p: string) => boolean>();
+type Matcher = (p: string, onDisk?: boolean) => boolean;
+const matchers = new WeakMap<string[], Matcher>();
 
-function matcherFor(globs: string[]): (p: string) => boolean {
+const compile = (glob: string | string[]) =>
+  // dot:true so notes under dot-folders still match `**` patterns.
+  picomatch(glob, { dot: true });
+
+/** Fold a glob's text but not its negated classes: `\W` and `\w` are opposites. */
+const foldGlob = (glob: string): string =>
+  glob
+    .split(/(\\[DWSB])/)
+    .map((part, i) => (i % 2 === 1 ? part : foldSpelling(part)))
+    .join('');
+
+/** Glob syntax that matches what something is not: `!(a)`, `[^a]`, `(?!a)`, `(?<!a)`. */
+const NEGATION = /!\(|\[\^|\(\?<?!/;
+
+/**
+ * One allow glob. It matches the path as written. A negation must hold for the
+ * folded spellings too, or `Notes/!(Secret)/**` would let `Notes/secret/` in.
+ *
+ * `onDisk` paths carry the disk's spelling of a path that already matched as
+ * typed. The folders the glob spells out may differ there in case or Unicode
+ * form (`journal/**` for a folder stored as `Journal`), so they are read as the
+ * glob writes them. Wildcards stay exact: `sec*` doesn't reach `Secret`.
+ */
+function includeMatcher(glob: string): Matcher {
+  const exact = compile(glob);
+  const folded = NEGATION.test(glob) ? compile(foldGlob(glob)) : undefined;
+  const base = picomatch.scan(glob).base.split('/').filter(Boolean);
+  const foldedBase = foldSpelling(base.join('/'));
+  return (path, onDisk = false) => {
+    let p = path;
+    if (onDisk && base.length > 0) {
+      const names = path.split('/');
+      if (foldSpelling(names.slice(0, base.length).join('/')) === foldedBase) {
+        p = [...base, ...names.slice(base.length)].join('/');
+      }
+    }
+    return exact(p) && (folded === undefined || foldedForms(p).every((f) => folded(f)));
+  };
+}
+
+/**
+ * macOS and Windows open `Secret/x.md` for `secret/x.md` too, so an exclusion
+ * also matches the folded spellings of a path.
+ */
+function matcherFor(globs: string[]): Matcher {
   let m = matchers.get(globs);
   if (m === undefined) {
     const { include, exclude } = splitGlobSet(globs);
-    // dot:true so notes under dot-folders still match `**` patterns.
-    const inc = picomatch(include, { dot: true });
-    const exc = exclude.length > 0 ? picomatch(exclude, { dot: true }) : undefined;
-    m = exc ? (p: string) => inc(p) && !exc(p) : inc;
+    const includes = include.map(includeMatcher);
+    const excluded = compile(exclude);
+    const excludedFolded = compile(exclude.map(foldGlob));
+    m = (p, onDisk) =>
+      includes.some((inc) => inc(p, onDisk)) &&
+      (exclude.length === 0 || !(excluded(p) || foldedForms(p).some((f) => excludedFolded(f))));
     matchers.set(globs, m);
   }
   return m;
 }
 
-/** True when `relPath` is inside the read scope (always true when unscoped). */
-export function isReadable(policy: WritePolicy, relPath: string): boolean {
+function inScope(globs: string[], relPath: string, onDisk = false): boolean {
+  return !ABSOLUTE.test(relPath) && matcherFor(globs)(normalizeRel(relPath), onDisk);
+}
+
+/**
+ * True when `relPath` is inside the read scope (always true when unscoped).
+ * Pass `onDisk` for the disk's spelling of a path whose typed spelling passed.
+ */
+export function isReadable(policy: WritePolicy, relPath: string, onDisk = false): boolean {
   if (!policy.readGlobs) return true;
-  return matcherFor(policy.readGlobs)(normalizeRel(relPath));
+  return inScope(policy.readGlobs, relPath, onDisk);
 }
 
 export function isWritable(policy: WritePolicy, relPath: string): boolean {
   if (policy.readOnly) return false;
   if (!isReadable(policy, relPath)) return false;
   if (!policy.writeGlobs) return true;
-  return matcherFor(policy.writeGlobs)(normalizeRel(relPath));
+  return inScope(policy.writeGlobs, relPath);
 }
 
 /**
@@ -148,8 +205,8 @@ export type ReservedFolder = (typeof RESERVED_FOLDERS)[number];
  * The reserved folder `inputPath` falls inside, or undefined. The path is
  * normalized the way `containVaultPath` resolves it, so `notes/../.trash/x`
  * counts. With `vaultRoot`, absolute paths inside the vault are caught too.
- * The comparison ignores case, and trailing dots and spaces that Windows
- * drops from a folder name, because Windows and default macOS file systems
+ * The comparison folds the spelling (`foldSpelling`) and drops trailing dots
+ * and spaces, as Windows does, because Windows and default macOS file systems
  * would put `.Trash./x` in the same folder as `.trash/x`. The check is on the
  * path as written. `assertWritable` refuses any path that crosses a symlink,
  * so a link can't lead a write into a reserved folder either (SHA-575).
@@ -158,7 +215,7 @@ export function reservedFolder(inputPath: string, vaultRoot?: string): ReservedF
   // Every write goes through here. Normalizing can only drop segments, never
   // create a name, so a path that doesn't mention either folder can't be in
   // one; skipping the path work keeps the common case at a string scan.
-  const lower = inputPath.toLowerCase();
+  const lower = foldSpelling(inputPath);
   if (!lower.includes('.seekstone') && !lower.includes('.trash')) return undefined;
   const rel =
     vaultRoot === undefined
@@ -166,9 +223,8 @@ export function reservedFolder(inputPath: string, vaultRoot?: string): ReservedF
       : relative(vaultRoot, resolve(vaultRoot, inputPath));
   // Drop an NTFS stream suffix too: on Windows `.trash::$INDEX_ALLOCATION`
   // names the `.trash` directory itself.
-  const first = (rel.split(/[\\/]/, 1)[0] ?? '')
+  const first = foldSpelling(rel.split(/[\\/]/, 1)[0] ?? '')
     .replace(/:.*$/, '')
-    .toLowerCase()
     .replace(/[. ]+$/, '');
   return RESERVED_FOLDERS.find((f) => f === first);
 }
@@ -179,15 +235,17 @@ export function reservedFolder(inputPath: string, vaultRoot?: string): ReservedF
  * internal path computation (e.g. periodic-note date resolution) and before
  * the first disk read, so a refused write never reveals whether a file exists.
  * Pass `vaultRoot` so an absolute path into a reserved folder is refused too.
- * `allow` exempts one reserved folder: `move_note` passes `.trash` for its
- * source, because moving a trashed note back out is how it is restored, and
+ * `allow` exempts one reserved folder: without a read scope, `move_note` passes
+ * `.trash` for its source, because moving a trashed note back out restores it, and
  * `undo_write` passes it for the journal entry's paths, which come from
  * Seekstone's own history rather than the caller.
  *
  * Last, a path that crosses a symlink below the vault root is refused:
  * Seekstone doesn't follow symlinks (SHA-575). For a new file the check stops
  * at the first folder that doesn't exist yet. A path that escapes the vault
- * as written is left to `containVaultPath`'s error.
+ * as written is left to `containVaultPath`'s error. The scopes and reserved
+ * folders are then checked again on the disk's own spelling of the path, for
+ * respellings the text alone doesn't show, such as a Windows short name.
  */
 export function assertWritable(
   policy: WritePolicy,
@@ -198,24 +256,50 @@ export function assertWritable(
   if (policy.readOnly) {
     throw new Error('Server is read-only (SEEKSTONE_READ_ONLY=1); write tools are disabled.');
   }
-  if (!isReadable(policy, relPath)) {
+  const scoped = policy.readGlobs !== undefined || policy.writeGlobs !== undefined;
+  const abs = resolve(vaultRoot, relPath);
+  assertInScope(policy, relPath, scoped ? relative(vaultRoot, abs) : relPath);
+  const reserved = reservedFolder(relPath, vaultRoot);
+  if (reserved !== undefined && reserved !== allow) throw reservedError(relPath, reserved);
+  if (crossesLink(vaultRoot, abs) !== undefined) {
+    throw symlinkWriteError(relPath);
+  }
+  if (!scoped && !relPath.includes('~')) return;
+  // Left to containVaultPath's error.
+  if (abs !== vaultRoot && !abs.startsWith(vaultRoot.endsWith(sep) ? vaultRoot : vaultRoot + sep))
+    return;
+  const spelling = diskSpelling(vaultRoot, abs);
+  // The disk couldn't say what this path is, so it can't be checked.
+  if (spelling === undefined) throw new Error(`Write not permitted: can't check "${relPath}".`);
+  assertInScope(policy, relPath, spelling, true);
+  const reservedOnDisk = reservedFolder(spelling);
+  if (reservedOnDisk !== undefined && reservedOnDisk !== allow) {
+    throw reservedError(relPath, reservedOnDisk);
+  }
+}
+
+function reservedError(relPath: string, folder: ReservedFolder): Error {
+  return new Error(
+    `Write not permitted: "${relPath}" is inside ${folder}/, which Seekstone reserves for write history and deleted notes.`,
+  );
+}
+
+/** Refuse `relPath` when `spelling`, one way to write it, is outside a scope. */
+function assertInScope(
+  policy: WritePolicy,
+  relPath: string,
+  spelling: string,
+  onDisk = false,
+): void {
+  if (!isReadable(policy, spelling, onDisk)) {
     throw new Error(
       `Write not permitted: "${relPath}" is outside SEEKSTONE_READ_PATHS (${policy.readGlobs?.join(', ')}).`,
     );
   }
-  if (!isWritable(policy, relPath)) {
+  if (policy.writeGlobs && !inScope(policy.writeGlobs, spelling, onDisk)) {
     throw new Error(
       `Write not permitted: "${relPath}" is outside SEEKSTONE_WRITE_PATHS (${policy.writeGlobs?.join(', ')}).`,
     );
-  }
-  const reserved = reservedFolder(relPath, vaultRoot);
-  if (reserved !== undefined && reserved !== allow) {
-    throw new Error(
-      `Write not permitted: "${relPath}" is inside ${reserved}/, which Seekstone reserves for write history and deleted notes.`,
-    );
-  }
-  if (crossesLink(vaultRoot, resolve(vaultRoot, relPath)) !== undefined) {
-    throw symlinkWriteError(relPath);
   }
 }
 
@@ -224,9 +308,14 @@ export function assertWritable(
  * picks itself (the notes a move or heading rename rewrites), which it skips
  * and reports instead of failing the whole call.
  */
-export function canWrite(policy: WritePolicy, relPath: string, vaultRoot: string): boolean {
+export function canWrite(
+  policy: WritePolicy,
+  relPath: string,
+  vaultRoot: string,
+  allow?: ReservedFolder,
+): boolean {
   try {
-    assertWritable(policy, relPath, vaultRoot);
+    assertWritable(policy, relPath, vaultRoot, allow);
     return true;
   } catch {
     return false;
@@ -234,11 +323,18 @@ export function canWrite(policy: WritePolicy, relPath: string, vaultRoot: string
 }
 
 /**
- * The read scope as walker options, so the index build only descends into
- * readable folders. Undefined when unscoped (the walker's default).
+ * A glob set as walker options. The globs keep the walk out of excluded folders
+ * spelled as written; `keep` drops files under any other spelling, so the walk
+ * and a direct read agree.
  */
-export function readScopeWalk(
-  policy: WritePolicy,
-): { include: string[]; exclude: string[] } | undefined {
-  return policy.readGlobs ? splitGlobSet(policy.readGlobs) : undefined;
+export function scopeWalk(globs: string[]): WalkOptions {
+  return {
+    ...splitGlobSet(globs),
+    keep: (relPath) => inScope(globs, relPath) && reservedFolder(relPath) === undefined,
+  };
+}
+
+/** The read scope as walker options. Undefined when unscoped (the walker's default). */
+export function readScopeWalk(policy: WritePolicy): WalkOptions | undefined {
+  return policy.readGlobs ? scopeWalk(policy.readGlobs) : undefined;
 }

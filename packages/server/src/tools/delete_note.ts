@@ -35,11 +35,19 @@ export interface DeleteNoteResult {
   contentHash: string;
 }
 
-/** Find a free destination name inside .trash/, suffixing before the extension on collision. */
-async function freeTrashPath(vaultRoot: string, noteBase: string): Promise<string> {
+/**
+ * Find a free destination name inside .trash/, suffixing before the extension on
+ * collision, or always with `suffix`.
+ */
+async function freeTrashPath(
+  vaultRoot: string,
+  noteBase: string,
+  suffix: boolean,
+): Promise<string> {
   const ext = extname(noteBase);
   const stem = noteBase.slice(0, noteBase.length - ext.length);
-  let candidate = `.trash/${noteBase}`;
+  const suffixed = () => `.trash/${stem}.${Date.now()}${ext}`;
+  let candidate = suffix ? suffixed() : `.trash/${noteBase}`;
   for (;;) {
     // lstat, not access: a symlink sitting at a candidate name counts as
     // taken, so the rename never replaces it (SHA-575).
@@ -49,7 +57,7 @@ async function freeTrashPath(vaultRoot: string, noteBase: string): Promise<strin
       return candidate;
     }
     // Epoch-ms suffix; loop guards the (test-speed) case of two collisions in one ms.
-    candidate = `.trash/${stem}.${Date.now()}${ext}`;
+    candidate = suffixed();
   }
 }
 
@@ -83,7 +91,10 @@ export async function deleteNote(
     await rm(absPath);
   } else {
     await mkdir(join(ctx.vaultRoot, '.trash'), { recursive: true });
-    trashedTo = await freeTrashPath(ctx.vaultRoot, basename(input.path));
+    // Under a read scope a plain name would show that no hidden note was deleted
+    // under it, so every name gets the suffix.
+    const scoped = ctx.policy.readGlobs !== undefined;
+    trashedTo = await freeTrashPath(ctx.vaultRoot, basename(input.path), scoped);
     // Same-volume rename: atomic, byte-identical, and invisible to the index —
     // the walker and watcher both exclude .trash/.
     await rename(absPath, join(ctx.vaultRoot, trashedTo));

@@ -251,6 +251,12 @@ describe('move_note keys (SHA-661)', () => {
     const move = () => moveNote(ctx, { from: 'src.md', to: 'DST.md', overwrite: true });
     ctx.policy = { readOnly: false, writeGlobs: ['**', '!dst.md'] };
     vi.mocked(readdir).mockResolvedValueOnce(names as never);
+    // Excluding dst.md excludes DST.md too, so this is refused as typed.
+    await expect(move()).rejects.toThrow('"DST.md" is outside SEEKSTONE_WRITE_PATHS');
+    vi.mocked(readdir).mockReset();
+    // Allowing only DST.md passes the typed name; the folded match is refused.
+    ctx.policy = { readOnly: false, writeGlobs: ['src.md', 'DST.md'] };
+    vi.mocked(readdir).mockResolvedValueOnce(names as never);
     await expect(move()).rejects.toThrow('"dst.md" is outside SEEKSTONE_WRITE_PATHS');
     if (!caseInsensitiveFs) {
       ctx.policy = PERMISSIVE_POLICY;

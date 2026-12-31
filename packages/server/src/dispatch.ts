@@ -143,6 +143,12 @@ function resultBytes(r: ToolResult): number {
   return n;
 }
 
+/** How to get a trashed note back. Under a read scope no tool can open `.trash/`. */
+function restoreHint(ctx: ServerContext): string {
+  if (!ctx.policy.readGlobs) return 'restore by moving it back';
+  return ctx.journal ? 'restore with undo_write' : 'restore it outside Seekstone';
+}
+
 /**
  * Route a tool call to its handler, logging the outcome. Returns an MCP tool
  * result; failures are converted to `{ isError: true }` (never thrown) so the
@@ -384,7 +390,7 @@ async function run(ctx: ServerContext, name: string, args: unknown): Promise<Too
       const input = DeleteNoteInput.parse(args);
       const result = await deleteNote(ctx, input);
       const text = result.trashedTo
-        ? `Moved ${result.path} to ${result.trashedTo} (recoverable — restore by moving it back). contentHash: ${result.contentHash}`
+        ? `Moved ${result.path} to ${result.trashedTo} (recoverable — ${restoreHint(ctx)}). contentHash: ${result.contentHash}`
         : `Permanently deleted ${result.path}.`;
       const audit: Record<string, unknown> = {
         path: result.path,

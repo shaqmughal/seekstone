@@ -1,6 +1,7 @@
 import { access, readdir } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
-import { isReadable, type WritePolicy } from './policy.js';
+import { isReadable, type ReservedFolder, reservedFolder, type WritePolicy } from './policy.js';
+import { diskSpelling } from './spelling.js';
 import { crossesLink, hasDotSegment, symlinkReadError } from './symlinks.js';
 
 /**
@@ -43,11 +44,19 @@ export function containVaultPath(vaultRoot: string, inputPath: string): string {
  * with a dot segment don't get that shortcut: the watcher ignores dot folders,
  * so it would never see one swapped for a link.
  *
+ * `.seekstone/` holds earlier text of every note, so it always looks missing.
+ * `.trash/` holds deleted notes from any folder, so it does under a read scope.
+ * `undo_write` passes `allow` for the `.trash/` paths in its own journal.
+ *
  * @throws Error `Path outside vault: <input>` when the resolved path escapes.
- * @throws ENOENT-shaped Error when the path is outside the read scope.
+ * @throws ENOENT-shaped Error when the path is hidden.
  * @throws Error `"<input>" goes through a symlink, ...` when it crosses a link.
  */
-export function resolveVaultPath(ctx: PathContext, inputPath: string): string {
+export function resolveVaultPath(
+  ctx: PathContext,
+  inputPath: string,
+  allow?: ReservedFolder,
+): string {
   const abs = containVaultPath(ctx.vaultRoot, inputPath);
   if (ctx.policy.readGlobs && !isReadable(ctx.policy, vaultRelative(ctx.vaultRoot, abs))) {
     throw notFoundError(abs);
@@ -56,7 +65,22 @@ export function resolveVaultPath(ctx: PathContext, inputPath: string): string {
     const key = indexKey(ctx.vaultRoot, abs);
     if (ctx.notes.has(key) && !hasDotSegment(key)) return abs;
   }
+  const scoped = ctx.policy.readGlobs !== undefined;
+  const reserved = (rel: string) => {
+    const folder = reservedFolder(rel);
+    return folder !== undefined && folder !== allow && (scoped || folder === '.seekstone');
+  };
+  const rel = indexKey(ctx.vaultRoot, abs);
+  if (reserved(rel)) throw notFoundError(abs);
   if (crossesLink(ctx.vaultRoot, abs) !== undefined) throw symlinkReadError(inputPath);
+  // `~` may be a Windows short name for a reserved folder.
+  if (scoped || rel.includes('~')) {
+    // The text passed, but the disk may open a hidden note under this spelling.
+    const onDisk = diskSpelling(ctx.vaultRoot, abs);
+    if (onDisk === undefined || !isReadable(ctx.policy, onDisk, true) || reserved(onDisk)) {
+      throw notFoundError(abs);
+    }
+  }
   return abs;
 }
 
@@ -88,6 +112,14 @@ export async function existsReadable(ctx: PathContext, inputPath: string): Promi
 function indexKey(vaultRoot: string, abs: string): string {
   const rel = abs.slice(vaultRoot.length + (vaultRoot.endsWith(sep) ? 0 : 1));
   return sep === '/' ? rel : rel.split(sep).join('/');
+}
+
+/**
+ * True when a journaled path is inside the read scope. Write tools journal the
+ * path as typed, which may be absolute.
+ */
+export function isVisible(ctx: PathContext, path: string): boolean {
+  return isReadable(ctx.policy, vaultRelative(ctx.vaultRoot, resolve(ctx.vaultRoot, path)));
 }
 
 /** Forward-slash vault-relative key, the same shape walkVault produces. */

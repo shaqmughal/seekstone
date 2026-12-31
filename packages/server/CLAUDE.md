@@ -16,11 +16,12 @@ Every rule here protects someone's notes. Tests enforce most of them, but read t
 - **Update the index through the helpers.** `upsertDoc`, `removeDoc`, `replaceDoc` and `refreshCachedNote` in `index/doc.ts`, and the `index/backlinks.ts` helpers, bump `ctx.generation`, which `list_tags`, `vault_stats` and `get_links` cache by. A direct `ctx.notes`/`ctx.backlinks` `set` or `delete` elsewhere serves stale results, and `index/index-guard.test.ts` fails on it.
 - **Audit.** A write tool's dispatch case in `dispatch.ts` returns an `audit` detail object with paths and counts only, never note content. Without it, calls aren't recorded when `SEEKSTONE_AUDIT_FILE` is set. See `docs/ARCHITECTURE.md` §2.
 - `.seekstone/` and `.trash/` are excluded from the walker.
-- **Reserved folders.** `assertWritable` refuses any path whose first segment is `.seekstone` or `.trash` (case-insensitive, after normalization). `ctx.vaultRoot` is its required third argument, so absolute paths are caught too. Two callers pass `'.trash'` as the `allow` argument: `move_note` for its source, so a deleted note can be restored by moving it back, and `undo_write` for the journal entry's paths, so a restore can be undone. Don't pass it for any other agent-supplied path. `delete_note`'s internal move into `.trash/` doesn't go through the check.
+- **Reserved folders.** `assertWritable` refuses any path whose first segment is `.seekstone` or `.trash` (in any spelling, after normalization). `ctx.vaultRoot` is its required third argument, so absolute paths are caught too. Two callers pass `'.trash'` as the `allow` argument: `move_note` for its source when no read scope is set, so a deleted note can be restored by moving it back, and `undo_write` for the journal entry's paths, so a restore can be undone. Don't pass it for any other agent-supplied path. `delete_note`'s internal move into `.trash/` doesn't go through the check.
 
 ## Reads
 
 - Every tool that reads a file by path goes through `resolveVaultPath` (`vault-path.ts`). That is how `SEEKSTONE_READ_PATHS` hides files consistently; the index hides them too. `tools/path-guard.test.ts` enforces it.
+- `resolveVaultPath` also answers like a missing file for `.seekstone/`, always, and for `.trash/` under a read scope, because both hold text the scope may hide. Its `allow` argument is only for `undo_write`'s own journal paths. Never pass it for an agent-supplied path.
 
 ## Symlinks
 

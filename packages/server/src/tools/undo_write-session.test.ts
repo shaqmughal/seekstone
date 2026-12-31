@@ -415,3 +415,76 @@ it('plans a case-only rename only where the disk keeps the two names apart', asy
     ]);
   }
 });
+
+it('never restores a file whose other spelling is in a hidden folder', async () => {
+  await createNote(ctx, { path: 'Secret/x.md', content: 'one' });
+  if (existsSync(at('secret/x.md'))) await append(ctx, { path: 'secret/x.md', content: 'two' });
+  else await createNote(ctx, { path: 'secret/x.md', content: 'two' });
+  for (const path of ['secret/x.md', 'Secret/x.md']) {
+    if (existsSync(at(path))) await deleteNote(ctx, { path });
+  }
+  ctx.policy = parseWritePolicy({ SEEKSTONE_READ_PATHS: '!Secret/**' });
+  const plan = await preview();
+  expect(plan.restore).toEqual([]);
+  expect(JSON.stringify(plan)).not.toContain('Secret');
+});
+
+it('plans a write made by absolute path under a read scope', async () => {
+  await createNote(ctx, { path: at('New.md'), content: 'x' });
+  ctx = await open('bbbbbbbb');
+  ctx.policy = parseWritePolicy({ SEEKSTONE_READ_PATHS: '!Secret/**' });
+  expect(await preview('last')).toMatchObject({
+    session: 'aaaaaaaa',
+    writes: 1,
+    restore: [{ path: 'New.md', to: 'absent' }],
+    skipped: [],
+  });
+});
+
+it('never plans over a deleted note a read scope hides, or shows its hash', async () => {
+  await deleteNote(ctx, { path: 'B.md' });
+  ctx = await open('bbbbbbbb');
+  await moveNote(ctx, { from: '.trash/B.md', to: 'Back.md' });
+  ctx.policy = parseWritePolicy({ SEEKSTONE_READ_PATHS: '!Secret/**' });
+  expect((await preview()).restore).toContainEqual({ path: '.trash/B.md', to: 'previous' });
+  await writeFile(at('.trash/B.md'), 'hidden', 'utf8');
+  const plan = await preview();
+  expect(plan.restore).toEqual([]);
+  expect(plan.skipped).toMatchObject([{ reason: 'changed_since' }]);
+  expect(JSON.stringify(plan)).not.toContain(contentHash('hidden'));
+});
+
+it('never plans a restore onto a path that a read scope hides on disk', async () => {
+  await mkdir(at('Secret'));
+  await writeFile(at('Secret/x.md'), 'one', 'utf8');
+  // Only a disk that ignores case opens this path.
+  if (!existsSync(at('secret/x.md'))) return;
+  await deleteNote(ctx, { path: 'secret/x.md' });
+  await writeFile(at('Secret/x.md'), 'again', 'utf8');
+  ctx.policy = parseWritePolicy({ SEEKSTONE_READ_PATHS: 's*/**' });
+  expect(await preview()).toMatchObject({
+    restore: [],
+    skipped: [{ paths: ['secret/x.md'], reason: 'out_of_scope' }],
+  });
+});
+
+it('never names a hidden note journaled before the vault folder moved', async () => {
+  await mkdir(at('Secret'));
+  await createNote(ctx, { path: at('Secret/x.md'), content: 'x' });
+  await append(ctx, { path: 'A.md', content: 'more' });
+  const old = vault;
+  vault = `${old}-moved`;
+  await rename(old, vault);
+  ctx = await open('bbbbbbbb');
+  const all = await preview('last');
+  expect(all.restore).toEqual([{ path: 'A.md', to: 'previous' }]);
+  expect(all.skipped).toMatchObject([{ reason: 'out_of_scope' }]);
+  ctx.policy = parseWritePolicy({ SEEKSTONE_READ_PATHS: '!Secret/**' });
+  const scoped = await undo({ session: 'last', dryRun: true });
+  expect(scoped?.text).not.toContain('Secret');
+  expect(JSON.parse(scoped?.text ?? '')).toMatchObject({
+    writes: 1,
+    restore: [{ path: 'A.md', to: 'previous' }],
+    skipped: [],
+  });
+});
