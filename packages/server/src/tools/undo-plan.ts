@@ -113,3 +113,30 @@ export function planSessionUndo(unsorted: readonly JournalEntry[], io: PlanIO): 
   }
   return plan;
 }
+
+/**
+ * A key two paths share when some disk may take them for one file. Wider than
+ * `foldPath`: APFS also folds `ß` to `ss`, a final sigma and ligatures, and
+ * Windows drops dots and spaces at the end of a name. Too wide is safe here,
+ * because `respellings` asks the disk.
+ */
+export const spellingKey = (path: string): string =>
+  path
+    .normalize('NFD')
+    .toLowerCase()
+    .toUpperCase()
+    .normalize('NFC')
+    .replace(/[. ]+(?=\/|$)/g, '');
+
+/**
+ * Which of `paths` (one `spellingKey`) may be the same file as another of
+ * them. `ids` holds each path's identity on disk, undefined when it isn't
+ * there. Only different identities prove two files. Two missing paths can't be
+ * told apart, whatever a third spelling shows.
+ */
+export function respellings(
+  paths: readonly string[],
+  ids: readonly (string | undefined)[],
+): string[] {
+  return paths.filter((_, i) => ids.some((id, j) => j !== i && id === ids[i]));
+}

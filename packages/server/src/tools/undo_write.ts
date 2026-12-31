@@ -8,14 +8,8 @@ import { addNoteBacklinks, removeNoteBacklinks, restoreInboundRefs } from '../in
 import { buildDoc, removeDoc, upsertDoc } from '../index/doc.js';
 import { isVoid, type JournalEntry } from '../journal.js';
 import { assertWritable, isReadable, isWritable, reservedFolder } from '../policy.js';
-import {
-  containVaultPath,
-  foldPath,
-  keyOnDisk,
-  resolveVaultPath,
-  vaultRelative,
-} from '../vault-path.js';
-import { planSessionUndo, type UndoPlan } from './undo-plan.js';
+import { containVaultPath, keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
+import { planSessionUndo, respellings, spellingKey, type UndoPlan } from './undo-plan.js';
 
 export const UndoWriteInput = z.object({
   seq: z
@@ -305,16 +299,11 @@ export async function undoSession(
 /** Matches no hash, so a path that can't be read is planned as changed. */
 const UNREADABLE = 'unreadable';
 
-/**
- * Paths that may be one file under two spellings (`Foo.md` and `foo.md`, or two
- * Unicode forms). Two spellings are two files when the disk shows them apart:
- * only one is there, or both are with different identities. When none is there,
- * nothing can tell.
- */
+/** Paths the session may have written as one file under two spellings (see `respellings`). */
 async function respelledPaths(ctx: ServerContext, paths: Set<string>): Promise<Set<string>> {
   const spellings = new Map<string, string[]>();
   for (const p of paths) {
-    const key = foldPath(p);
+    const key = spellingKey(p);
     const same = spellings.get(key);
     if (same === undefined) spellings.set(key, [p]);
     else same.push(p);
@@ -323,9 +312,7 @@ async function respelledPaths(ctx: ServerContext, paths: Set<string>): Promise<S
   for (const same of spellings.values()) {
     if (same.length === 1) continue;
     const ids = await Promise.all(same.map((p) => fileId(join(ctx.vaultRoot, p))));
-    const there = ids.filter((id) => id !== undefined);
-    if (there.length > 0 && new Set(there).size === there.length) continue;
-    for (const p of same) out.add(p);
+    for (const p of respellings(same, ids)) out.add(p);
   }
   return out;
 }

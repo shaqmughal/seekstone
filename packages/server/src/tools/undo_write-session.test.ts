@@ -230,6 +230,8 @@ it.each([
   ['case', 'Foo.md', 'foo.md'],
   ['folder case', 'Dir/x.md', 'dir/x.md'],
   ['Unicode form', 'Caf\u00e9.md', 'Cafe\u0301.md'],
+  ['sharp s', 'Stra\u00dfe.md', 'STRASSE.md'],
+  ['final sigma', '\u03bf\u03b4\u03bf\u03c2.md', '\u039f\u0394\u039f\u03a3.md'],
 ])('never restores one file written under two spellings (%s)', async (_, first, second) => {
   await createNote(ctx, { path: first, content: 'one' });
   const folds = existsSync(at(second));
