@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { contentHash } from '../content-hash.js';
 import { Journal, type JournalEntry, journalWrite } from '../journal.js';
-import { type PlanIO, planSessionUndo } from './undo-plan.js';
+import { type PlanIO, planSessionUndo, respellings, spellingKey } from './undo-plan.js';
 
 type F = [path: string, pre: string | null, post: string | null];
 /** Entries from [seq, ...files]; files as [path, preHash, postHash]. The first starts the session. */
@@ -164,15 +164,25 @@ describe('planSessionUndo', () => {
     expect(plan(es, { A: 'e' }).skipped).toEqual([{ paths: ['A', 'B'], reason: 'changed_since' }]);
   });
 
-  it('reports a group whose unchanged path lost its pre-image as not undoable', () => {
+  it('restores a group whose unchanged path lost a pre-image it does not need', () => {
+    // SHA-707 review item 5: A ends the session as it started, so a0 is never read.
     const es = log([1, ['A', 'a0', 'a1'], ['B', 'b0', 'b1']], [2, ['A', 'a1', 'a0']]);
     const p = plan(es, {}, { hasPreimage: (h) => h !== 'a0' });
-    expect(p.notUndoable).toEqual([{ paths: ['A', 'B'], seqs: [1] }]);
+    expect(p).toEqual({ restore: [prev('B')], skipped: [], notUndoable: [] });
+  });
+
+  it('plans entries given out of seq order as if sorted', () => {
+    const es = log([1, ['A', 'a0', 'a1']], [2, ['A', 'a1', 'a2']], [3, ['B', 'b0', 'b1']]);
+    // `plan` takes disk from the last entry given, so pin A to the session's end.
+    const reversed = plan([...es].reverse(), { A: 'a2' });
+    expect(reversed).toEqual(plan(es));
+    expect(reversed.restore).toEqual([prev('A'), prev('B')]);
   });
 
   it("reports every group as not undoable when the session's first row is gone", () => {
     const [, ...rest] = log([1, ['A', 'a0', 'a1']], [2, ['A', 'a1', 'a2']], [3, ['B', 'b0', 'b1']]);
     expect(plan(rest)).toEqual({
+      reason: 'history_trimmed',
       restore: [],
       skipped: [],
       notUndoable: [
@@ -219,7 +229,12 @@ describe('planSessionUndo with a compacted journal', () => {
         writable: () => true,
       });
       // Without the mark, N.md would be restored to n1, which the session wrote.
-      expect(p).toEqual({ restore: [], skipped: [], notUndoable: [{ paths: ['N.md'], seqs: [] }] });
+      expect(p).toEqual({
+        reason: 'history_trimmed',
+        restore: [],
+        skipped: [],
+        notUndoable: [{ paths: ['N.md'], seqs: [] }],
+      });
     } finally {
       await rm(vault, { recursive: true, force: true });
     }
@@ -253,4 +268,32 @@ describe('planSessionUndo after a voided write', () => {
       await rm(vault, { recursive: true, force: true });
     }
   });
+});
+
+describe('one file under two spellings', () => {
+  it.each([
+    ['Foo.md', 'foo.md'],
+    ['Caf\u00e9.md', 'Cafe\u0301.md'],
+    ['Stra\u00dfe.md', 'STRASSE.md'],
+    ['\u03bf\u03b4\u03bf\u03c2.md', '\u03bf\u03b4\u03bf\u03c3.md'],
+    ['\ufb01n.md', 'fin.md'],
+    ['\u00b5.md', '\u03bc.md'],
+    ['Dir/x.md', 'Dir. /x.md'],
+  ])('%s and %s share a key', (a, b) => expect(spellingKey(a)).toBe(spellingKey(b)));
+
+  it('keeps different names apart', () => {
+    expect(new Set(['a.md', 'b.md', '.a.md', 'a/b.md', 'a.b.md'].map(spellingKey)).size).toBe(5);
+  });
+
+  it.each([
+    ['one identity', ['1', '1'], ['a', 'b']],
+    ['two identities', ['1', '2'], []],
+    ['one missing', ['1', undefined], []],
+    ['both missing', [undefined, undefined], ['a', 'b']],
+    // A third spelling on disk says nothing about the two that are gone.
+    ['two of three missing', [undefined, undefined, '1'], ['a', 'b']],
+    ['two of three the same', ['1', '1', '2'], ['a', 'b']],
+  ])('%s', (_, ids, same) =>
+    expect(respellings(['a', 'b', 'c'].slice(0, ids.length), ids)).toEqual(same),
+  );
 });

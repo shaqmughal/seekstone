@@ -6,6 +6,8 @@ import type { JournalEntry } from '../journal.js';
  * leave and why. Pure: disk, journal and policy come in through `PlanIO`.
  */
 export interface UndoPlan {
+  /** Set when compaction dropped the session's first rows (see `notUndoable`). */
+  reason?: 'history_trimmed';
   restore: { path: string; to: 'previous' | 'absent' }[];
   /** Only paths the read scope shows. */
   skipped: { paths: string[]; reason: 'changed_since' | 'chain_broken' | 'out_of_scope' }[];
@@ -21,11 +23,20 @@ export interface PlanIO {
   /** Hash on disk now; null when absent. */
   currentHash(path: string): string | null;
   hasPreimage(hash: string): boolean;
+  /**
+   * The session also wrote this path under another spelling of what may be the
+   * same file. Its chain is then split in two, so neither half can be trusted.
+   */
+  respelled?(path: string): boolean;
+  /** A folder on the way to this path is a file now, so nothing can be put back there. */
+  blocked?(path: string): boolean;
   visible(path: string): boolean;
   writable(path: string): boolean;
 }
 
-export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): UndoPlan {
+export function planSessionUndo(unsorted: readonly JournalEntry[], io: PlanIO): UndoPlan {
+  // The chain checks and the session-start mark both rely on seq order.
+  const entries = [...unsorted].sort((a, b) => a.seq - b.seq);
   // Per path: hash before the session's first write and after its last, the
   // entry holding the first pre-image, and whether an outside write broke the chain.
   const state = new Map<
@@ -70,26 +81,30 @@ export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): U
   // Without the session's first row, a path's earliest remaining pre-image may
   // be one the session wrote, and paths only in the dropped rows are missing.
   // A voided first row keeps the mark but has no files.
-  const first = entries.find((e) => e.files.length > 0 || e.sessionStart === true);
-  const truncated = first?.sessionStart !== true;
-  const plan: UndoPlan = { restore: [], skipped: [], notUndoable: [] };
+  const truncated = entries[0] !== undefined && entries[0].sessionStart !== true;
+  const plan: UndoPlan = truncated
+    ? { reason: 'history_trimmed', restore: [], skipped: [], notUndoable: [] }
+    : { restore: [], skipped: [], notUndoable: [] };
   for (const paths of groups.values()) {
     const at = (p: string) => state.get(p) as NonNullable<ReturnType<typeof state.get>>;
     // Hidden names never reach the result; a group with none shown is left out.
     const shown = paths.filter((p) => io.visible(p));
-    const evicted = paths.filter(
-      (p) => at(p).before !== null && !io.hasPreimage(at(p).before as string),
-    );
+    // A path back at its first state needs no pre-image, so losing it blocks nothing.
+    const content = paths.filter((p) => at(p).before !== null && at(p).before !== at(p).after);
+    const evicted = content.filter((p) => !io.hasPreimage(at(p).before as string));
     if (shown.length < paths.length || !paths.every((p) => io.writable(p))) {
       if (shown.length > 0) plan.skipped.push({ paths: shown, reason: 'out_of_scope' });
-    } else if (paths.some((p) => at(p).broken)) {
+    } else if (paths.some((p) => at(p).broken || io.respelled?.(p) === true)) {
       plan.skipped.push({ paths, reason: 'chain_broken' });
     } else if (truncated) {
       plan.notUndoable.push({ paths, seqs: [] });
     } else if (evicted.length > 0) {
       const seqs = [...new Set(evicted.map((p) => at(p).seq))].sort((a, b) => a - b);
       plan.notUndoable.push({ paths, seqs });
-    } else if (paths.some((p) => io.currentHash(p) !== at(p).after)) {
+    } else if (
+      paths.some((p) => io.currentHash(p) !== at(p).after) ||
+      content.some((p) => io.blocked?.(p) === true)
+    ) {
       // Last, as the one reason `force` (part B2) may override.
       plan.skipped.push({ paths, reason: 'changed_since' });
     } else {
@@ -100,4 +115,31 @@ export function planSessionUndo(entries: readonly JournalEntry[], io: PlanIO): U
     }
   }
   return plan;
+}
+
+/**
+ * A key two paths share when some disk may take them for one file. Wider than
+ * `foldPath`: APFS also folds `ß` to `ss`, a final sigma and ligatures, and
+ * Windows drops dots and spaces at the end of a name. Too wide is safe here,
+ * because `respellings` asks the disk.
+ */
+export const spellingKey = (path: string): string =>
+  path
+    .normalize('NFD')
+    .toLowerCase()
+    .toUpperCase()
+    .normalize('NFC')
+    .replace(/[. ]+(?=\/|$)/g, '');
+
+/**
+ * Which of `paths` (one `spellingKey`) may be the same file as another of
+ * them. `ids` holds each path's identity on disk, undefined when it isn't
+ * there. Only different identities prove two files. Two missing paths can't be
+ * told apart, whatever a third spelling shows.
+ */
+export function respellings(
+  paths: readonly string[],
+  ids: readonly (string | undefined)[],
+): string[] {
+  return paths.filter((_, i) => ids.some((id, j) => j !== i && id === ids[i]));
 }
