@@ -53,9 +53,15 @@ import { writeAll } from './write-all.js';
  * Retention is size-capped (`SEEKSTONE_HISTORY_MAX_SIZE`, default 50 MB of
  * blobs) and count-capped (`SEEKSTONE_HISTORY_MAX_ENTRIES`, default 1000).
  * Over the size cap, eviction drops the oldest entries' blobs; the entry stays
- * listed with `undoable: false`. Over the entry cap, the oldest rows are
- * deleted from the manifest along with their blobs, so they stop being listed
- * (WRITE-SAFETY, retention). `SEEKSTONE_HISTORY=0`
+ * listed with `undoable: false`. The size check leaves out the pre-images of
+ * the entry being committed, which count from the next commit on (unless its
+ * row is voided first and no other row uses them), so a write that fails after
+ * its commit has not evicted older history to make room for its own
+ * pre-images; the cap can run over by one entry's pre-images until then. That
+ * commit still evicts what an earlier write owed under the byte cap, and the
+ * entry cap still applies.
+ * Over the entry cap, the oldest rows are deleted from the manifest along with
+ * their blobs, so they stop being listed (WRITE-SAFETY, retention). `SEEKSTONE_HISTORY=0`
  * disables the journal entirely (ctx.journal is undefined; tools skip it).
  *
  * Several server processes can share a vault. Every manifest change holds
@@ -817,7 +823,7 @@ export class Journal {
     this.started = true;
     this.entries.push(entry);
     try {
-      await this.evict();
+      await this.evict(entry);
     } catch (err) {
       // The entry is committed, so the write goes ahead. The old rows are
       // still in the manifest: reread it, and the next commit compacts again.
@@ -965,7 +971,7 @@ export class Journal {
    * manifest rewritten atomically; over the byte cap, the oldest entries'
    * blobs are removed but the rows stay (listed as undoable: false).
    */
-  private async evict(): Promise<void> {
+  private async evict(newest: JournalEntry): Promise<void> {
     const refs = new Map<string, number>();
     for (const e of this.entries) {
       for (const f of e.files) {
@@ -991,15 +997,30 @@ export class Journal {
       rewrite = true;
     }
     // Never evict the entry just committed — a write must be undoable at
-    // least until the next one lands, whatever the cap. The byte cap counts
-    // real sizes: over it, every blob is measured on disk first, so a cached
-    // size that's too high can't delete undo history the cap allows. If a
-    // size can't be read, nothing is evicted for size (the entry cap still
-    // applies): keeping history beats deleting it on a guess.
+    // least until the next one lands, whatever the cap. Its pre-images don't
+    // count toward the byte cap until the next commit either (SHA-723): the
+    // vault write comes after this, and if it fails, the history it would
+    // have evicted can't be brought back. Each distinct hash is left out
+    // once, even one an older row shares, since evicting that row frees
+    // nothing. So the cap can run over by one entry's pre-images.
+    const own = new Set<string>();
+    for (const f of newest.files) if (f.preHash !== null) own.add(f.preHash);
+    // The byte cap counts real sizes: over it, every blob is measured on disk
+    // first, so a cached size that's too high can't delete undo history the
+    // cap allows. This check uses the full total, the newest entry's
+    // pre-images included, so an older blob that grew outside Seekstone is
+    // caught by this commit. If a size can't be read, nothing is evicted for
+    // size (the entry cap still applies): keeping history beats deleting it on
+    // a guess.
     const sized = this.totalBytes <= this.config.maxBytes || this.measureBlobs();
+    // Summed after measuring, which can change the cached sizes. The loop below
+    // never drops the newest entry's blobs (it still references them), so
+    // `left` stays right while it runs.
+    let left = 0;
+    for (const hash of own) left += this.blobSizes.get(hash) ?? 0;
     for (
       let i = 0;
-      sized && this.totalBytes > this.config.maxBytes && i < this.entries.length - 1;
+      sized && this.totalBytes - left > this.config.maxBytes && i < this.entries.length - 1;
       i++
     ) {
       await dropBlobs(this.entries[i] as JournalEntry);

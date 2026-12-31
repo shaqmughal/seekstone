@@ -245,3 +245,48 @@ describe('appendNote re-check before the rename (SHA-670)', () => {
     await rm(vault, { recursive: true, force: true });
   });
 });
+
+describe('appendNote that fails at the byte cap keeps older undo history (SHA-723)', () => {
+  // Three 10-byte notes; the cap holds two pre-images.
+  async function atCap() {
+    const vault = await mkdtemp(join(tmpdir(), 'seekstone-append-cap-'));
+    const journal = await Journal.open(vault, { maxBytes: 20, maxEntries: 1000 });
+    const ctx: ServerContext = { ...buildCtx(vault, []), journal };
+    for (const name of ['a', 'b', 'c']) {
+      await writeFile(join(vault, `${name}.md`), `${name.repeat(9)}\n`, 'utf8');
+    }
+    await appendNote(ctx, { path: 'a.md', content: 'more' }); // seq 1
+    await appendNote(ctx, { path: 'b.md', content: 'more' }); // seq 2
+    expect(journal.storedBytes).toBe(20);
+    return { vault, ctx };
+  }
+  const undoable = (ctx: ServerContext) =>
+    Object.fromEntries(listWrites(ctx, {}).writes.map((w) => [w.seq, w.undoable]));
+
+  it('after a re-check conflict', async () => {
+    const { vault, ctx } = await atCap();
+    const beforeRename = () => writeFile(join(vault, 'c.md'), 'edited outside\n', 'utf8');
+    const err = await appendNote(ctx, { path: 'c.md', content: 'more' }, { beforeRename }).catch(
+      (e: Error) => JSON.parse(e.message),
+    );
+    expect(err).toMatchObject({ error: 'hash_conflict', path: 'c.md' });
+    expect(undoable(ctx)).toEqual({ 1: true, 2: true });
+    await expect(undoWrite(ctx, { seq: 1 })).resolves.toMatchObject({ seq: 1 });
+    expect(await readFile(join(vault, 'a.md'), 'utf8')).toBe(`${'a'.repeat(9)}\n`);
+    await rm(vault, { recursive: true, force: true });
+  });
+
+  it('after a failed rename', async () => {
+    const { vault, ctx } = await atCap();
+    const renameFn = () =>
+      Promise.reject(Object.assign(new Error('disk full'), { code: 'ENOSPC' }));
+    await expect(appendNote(ctx, { path: 'c.md', content: 'more' }, { renameFn })).rejects.toThrow(
+      'disk full',
+    );
+    expect(await readFile(join(vault, 'c.md'), 'utf8')).toBe(`${'c'.repeat(9)}\n`);
+    // The row stays (only a conflict voids it), but older entries keep their pre-images.
+    expect(undoable(ctx)).toEqual({ 1: true, 2: true, 3: true });
+    await expect(undoWrite(ctx, { seq: 1 })).resolves.toMatchObject({ seq: 1 });
+    await rm(vault, { recursive: true, force: true });
+  });
+});

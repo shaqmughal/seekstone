@@ -18,6 +18,7 @@ const fail = vi.hoisted(() => ({
   blobStat: false as boolean | string, // true: the next blob; a hash: that blob
   blobStatTimes: 1, // how many stats fail before blobStat clears
   blobStats: 0,
+  blobGone: '', // stats of this hash find no file, as if it had been deleted
   blobRename: '' as '' | 'placed' | 'refused',
   append: false, // the next manifest append fails
 }));
@@ -46,6 +47,7 @@ vi.mock('node:fs', async (importOriginal) => {
   const statSync = ((path: string, ...rest: unknown[]) => {
     const isBlob = /[\\/]blobs[\\/][0-9a-f]{64}$/.test(String(path));
     if (isBlob) fail.blobStats++;
+    if (isBlob && fail.blobGone && String(path).endsWith(fail.blobGone)) return undefined;
     if (
       isBlob &&
       (fail.blobStat === true || (fail.blobStat && String(path).endsWith(fail.blobStat)))
@@ -86,6 +88,7 @@ afterEach(async () => {
   fail.blobScan = false;
   fail.blobStat = false;
   fail.blobStatTimes = 1;
+  fail.blobGone = '';
   fail.blobRename = '';
   fail.append = false;
   await rm(vault, { recursive: true, force: true });
@@ -168,8 +171,9 @@ describe('Journal: a failed blob scan', () => {
   it('runs again on the next refresh even when the manifest has not changed', async () => {
     const a = await Journal.open(vault, BIG);
     await journalWrite({ journal: a }, 'a', 'a.md', 'shared', 'x'); // seq 1: a caches the blob
-    // Another process with a small cap commits and evicts seq 1's blob.
-    const b = await Journal.open(vault, { maxBytes: 10, maxEntries: 1e6 });
+    // Another process with a small cap commits and evicts seq 1's blob
+    // (6 bytes counted, its own 7 left out, > 5).
+    const b = await Journal.open(vault, { maxBytes: 5, maxEntries: 1e6 });
     await journalWrite({ journal: b }, 'b', 'b.md', 'other12', 'z');
     await expect(readFile(blob('shared'))).rejects.toThrow(/ENOENT/);
 
@@ -323,14 +327,48 @@ describe('Journal: a repair whose commit is rolled back in another process', () 
 
 describe('Journal: byte-cap eviction after damage outside Seekstone, with no repair', () => {
   it('measures every blob, so a shrunken newer blob cannot cost an older entry its undo', async () => {
-    const j = await Journal.open(vault, { maxBytes: 20, maxEntries: 1e6 });
+    const j = await Journal.open(vault, { maxBytes: 17, maxEntries: 1e6 });
     await journalWrite({ journal: j }, 'a', 'a.md', 'f1', 'x'); // seq 1, 2 bytes
     await journalWrite({ journal: j }, 'b', 'b.md', 'sixteen-bytes-xx', 'x'); // seq 2
-    await truncate(blob('sixteen-bytes-xx'), 1); // 18 bytes counted, 3 on disk
-    await journalWrite({ journal: j }, 'c', 'c.md', 'o12', 'x'); // counted 21 > 20
+    await truncate(blob('sixteen-bytes-xx'), 1); // 18 bytes cached, 3 on disk
+    // Counted 18 without seq 3's own 3 bytes > 17
+    await journalWrite({ journal: j }, 'c', 'c.md', 'o12', 'x');
     expect(await readFile(blob('f1'), 'utf8')).toBe('f1');
     expect(j.storedBytes).toBe(6);
     expect(j.isUndoable(j.get(1) as JournalEntry)).toBe(true);
+  });
+});
+
+describe('Journal: a pre-image grown outside Seekstone', () => {
+  it('is measured when only the new entry takes the cached total over the cap', async () => {
+    const j = await Journal.open(vault, { maxBytes: 20, maxEntries: 1000 });
+    await journalWrite({ journal: j }, 't', 'a.md', 'a'.repeat(20), 'x');
+    await writeFile(blob('a'.repeat(20)), 'z'.repeat(100));
+    // Cached: 20 + 20 bytes, of which the new entry's 20 don't count. Real: 100 + 20.
+    await journalWrite({ journal: j }, 't', 'b.md', 'b'.repeat(20), 'x');
+    expect(j.storedBytes).toBe(20);
+    expect(j.list({ limit: 10 }).writes.map((w) => [w.seq, w.undoable])).toEqual([
+      [2, true],
+      [1, false],
+    ]);
+    await expect(readFile(blob('a'.repeat(20)))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});
+
+describe("Journal: the newest entry's pre-image deleted outside Seekstone during its commit", () => {
+  it('counts as 0 bytes, so what an earlier write owed is still evicted', async () => {
+    const j = await Journal.open(vault, { maxBytes: 20, maxEntries: 1000 });
+    await journalWrite({ journal: j }, 't', 'a.md', 'a'.repeat(15), 'x');
+    await journalWrite({ journal: j }, 't', 'b.md', 'b'.repeat(15), 'x');
+    fail.blobGone = contentHash('c'.repeat(15));
+    // Cached: 45 bytes, so every blob is measured. The first two are found: 30 > 20.
+    await journalWrite({ journal: j }, 't', 'c.md', 'c'.repeat(15), 'x');
+    expect(j.storedBytes).toBe(15);
+    expect(j.list({ limit: 10 }).writes.map((w) => [w.seq, w.undoable])).toEqual([
+      [3, false],
+      [2, true],
+      [1, false],
+    ]);
   });
 });
 

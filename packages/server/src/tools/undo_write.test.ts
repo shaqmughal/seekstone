@@ -372,9 +372,11 @@ describe('undo_write — semantics', () => {
   });
 
   it('reports evicted entries as not undoable and refuses to undo them', async () => {
-    ctx = await freshCtx({ maxBytes: A.length + 10 });
+    // A write's own pre-image counts from the next commit on (SHA-723), so
+    // the cap is below A: at seq 2, A alone is over it.
+    ctx = await freshCtx({ maxBytes: A.length - 1 });
     await appendNote(ctx, { path: 'Alpha.md', content: 'one' }); // pre = A
-    await appendNote(ctx, { path: 'Beta.md', content: 'two' }); // pre = B → over cap → evict 1
+    await appendNote(ctx, { path: 'Beta.md', content: 'two' }); // pre = B → A over cap → evict 1
     const rows = listWrites(ctx, {}).writes;
     expect(rows.find((r) => r.seq === 1)?.undoable).toBe(false);
     await expect(undoWrite(ctx, { seq: 1 })).rejects.toThrow(/entry_evicted/);
