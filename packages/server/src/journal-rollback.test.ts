@@ -487,6 +487,34 @@ describe('Journal.voidEntry: the row of a write that lost its re-check (SHA-670)
     expect(tools(other)).toEqual(['3c', '1a']);
   });
 
+  it('rewriteEntryFiles keeps only the landed files, and voids the row when none landed (SHA-673)', async () => {
+    const j = await Journal.open(vault, BIG, { log });
+    const txn = j.begin('move_note');
+    for (const p of ['a.md', 'b.md', 'c.md']) await txn.add(p, `old ${p}`, `new ${p}`);
+    await txn.commit();
+    await write(j, 'after');
+    const before = await lines();
+    const row = JSON.parse(before[0] ?? '') as JournalEntry;
+    await j.rewriteEntryFiles(1, ['a.md', 'b.md', 'c.md']); // all landed: no change
+    expect(await lines()).toEqual(before);
+
+    await j.rewriteEntryFiles(1, ['a.md', 'b.md']);
+    const cut = JSON.stringify({ ...row, files: row.files.slice(0, 2) });
+    expect(await lines()).toEqual([cut, before[1], '']);
+    for (const journal of [j, await Journal.open(vault, BIG)]) {
+      expect(journal.list().writes.map((w) => [w.seq, w.undoable])).toEqual([
+        [2, true],
+        [1, true],
+      ]);
+      expect(journal.hasPreimage(contentHash('old b.md'))).toBe(true);
+      expect(journal.hasPreimage(contentHash('old c.md'))).toBe(false);
+    }
+
+    await j.rewriteEntryFiles(1, []);
+    expect(JSON.parse((await lines())[0] ?? '')).toMatchObject({ seq: 1, tool: 'void', files: [] });
+    expect(warnings).toEqual([]);
+  });
+
   it('a kill while voiding the last row never frees its seq', async () => {
     const j = await Journal.open(vault, BIG, { log });
     await write(j, 'a');

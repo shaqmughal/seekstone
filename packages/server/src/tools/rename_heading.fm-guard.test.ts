@@ -10,7 +10,8 @@ import { renameHeading } from './rename_heading.js';
 // Corrupt the frontmatter region on write to prove the post-write guard
 // actually fires — the same failure class patch_note's verifyFrontmatter
 // defends against.
-vi.mock('../atomic-write.js', () => ({
+vi.mock('../atomic-write.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../atomic-write.js')>()),
   atomicWrite: async (absPath: string, content: string) => {
     const { writeFile: wf } = await import('node:fs/promises');
     await wf(absPath, content.replace('title: Subject', 'title: CORRUPTED'), 'utf8');

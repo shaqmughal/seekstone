@@ -55,3 +55,34 @@ export function writeConflict(
     }),
   );
 }
+
+/**
+ * The hash_conflict error for a multi-file write that stopped because `paths`
+ * changed on disk (SHA-673). With nothing written it lists only those. Once
+ * some files landed it also says which did and which didn't.
+ */
+export function filesConflict(
+  paths: string[],
+  written: string[],
+  notWritten: string[],
+  seq?: number,
+): Error {
+  const base = { error: 'hash_conflict', stage: 'write', paths };
+  if (written.length === 0) {
+    return new Error(
+      JSON.stringify({
+        ...base,
+        hint: 'These notes changed on disk while this write was in progress, and nothing was written. Re-read them and retry.',
+      }),
+    );
+  }
+  const undo = seq === undefined ? '' : ` undo_write({ seq: ${seq} }) reverts the written ones.`;
+  return new Error(
+    JSON.stringify({
+      ...base,
+      written,
+      notWritten,
+      hint: `A note changed on disk partway through, so this write stopped. Notes in notWritten still have their old links.${undo}`,
+    }),
+  );
+}

@@ -92,7 +92,7 @@ export async function atomicWrite(
  * for null, doesn't exist). A match costs a read and a compare, no hash.
  * Sync, as in the journal: an async read costs four thread-pool round trips.
  */
-function recheck(absPath: string, expect: string | null): void {
+export function recheck(absPath: string, expect: string | null): void {
   let actual: string | null;
   try {
     actual = readFileSync(absPath, 'utf8');
@@ -178,17 +178,31 @@ export interface RenameRetryDeps {
 export async function renameWithRetry(
   from: string,
   to: string,
+  { platform, renameFn = rename, sleep, check }: RenameRetryDeps = {},
+): Promise<void> {
+  await retryLocked(
+    async () => {
+      check?.();
+      await renameFn(from, to);
+    },
+    { platform, sleep },
+  );
+}
+
+/**
+ * Run `fn`, again with short backoff while it fails with a Windows lock code.
+ * Any other error, platform or a lock that outlasts the backoff throws as is.
+ */
+export async function retryLocked(
+  fn: () => void | Promise<void>,
   {
     platform = process.platform,
-    renameFn = rename,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
-    check,
-  }: RenameRetryDeps = {},
+  }: Pick<RenameRetryDeps, 'platform' | 'sleep'> = {},
 ): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
-      check?.();
-      await renameFn(from, to);
+      await fn();
       return;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code ?? '';

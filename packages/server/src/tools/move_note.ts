@@ -1,7 +1,13 @@
-import { lstat, mkdir, readFile, rename } from 'node:fs/promises';
+import { lstat, mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
-import { atomicWrite } from '../atomic-write.js';
+import {
+  type AtomicWriteDeps,
+  atomicWrite,
+  recheck,
+  renameWithRetry,
+  WriteConflictError,
+} from '../atomic-write.js';
 import { assertHashMatch, contentHash } from '../content-hash.js';
 import type { ServerContext } from '../context.js';
 import {
@@ -11,6 +17,7 @@ import {
 } from '../index/backlinks.js';
 import { buildDoc, removeDoc, upsertDoc } from '../index/doc.js';
 import { buildResolveMaps } from '../index/resolve.js';
+import { type PlannedFile, preflight, stopped } from '../multi-write.js';
 import { assertWritable, canWrite } from '../policy.js';
 import { keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
 import { hasMarkdownLinkTo, rewriteNoteLinks } from './rewrite_links.js';
@@ -50,9 +57,17 @@ export interface MoveNoteResult {
   contentHash: string;
 }
 
+/**
+ * Move a note and rewrite the links that point at it. Every file is compared
+ * with what the move is based on before any file changes, and again right
+ * before its own rename (SHA-673), so an outside save is kept and reported as
+ * `hash_conflict`. `deps` are `atomicWrite`'s test seams, used for the note's
+ * own rename too; production callers pass nothing.
+ */
 export async function moveNote(
   ctx: ServerContext,
   rawInput: MoveNoteInput,
+  deps?: AtomicWriteDeps,
 ): Promise<MoveNoteResult> {
   // Parse here (not only in dispatch) so defaults like rewriteLinks apply to
   // direct callers too — same pattern as periodic_note.
@@ -99,6 +114,8 @@ export async function moveNote(
   let toKey = givenKey;
   // The existing entry `to` overwrites, if any.
   let replacedKey: string | undefined;
+  // True when `to` is another spelling of the source: one file, not two.
+  let sameFile = false;
   if (existingAtTo !== null) {
     replacedKey = await entryKey(ctx, absTo);
     if (replacedKey === fromKey) {
@@ -108,6 +125,7 @@ export async function moveNote(
       if (givenKey === fromKey) return unmoved(fromKey, raw);
       replacedKey = undefined;
       existingAtTo = null;
+      sameFile = true;
       // One file means one folder: the rename changes only the file name, so
       // the folder keeps its spelling on disk (`sub/a.md` -> `SUB/A.md` lands
       // at `sub/A.md`). Vault keys always use `/`.
@@ -169,17 +187,44 @@ export async function moveNote(
     rewrites.push({ path, pre: doc.raw, content, count });
   }
 
+  let seq: number | undefined;
   if (ctx.journal) {
     const txn = ctx.journal.begin('move_note');
     await txn.add(fromKey, raw, null);
     await txn.add(toKey, existingAtTo, raw);
     for (const r of rewrites) if (r.count > 0) await txn.add(r.path, r.pre, r.content);
-    await txn.commit();
+    seq = (await txn.commit()).seq;
   }
 
-  await mkdir(dirname(absTo), { recursive: true });
   // Rename onto the replaced entry's own name: NTFS would take `to`'s spelling.
-  await rename(absFrom, toKey === givenKey ? absTo : join(ctx.vaultRoot, toKey));
+  const dest = toKey === givenKey ? absTo : join(ctx.vaultRoot, toKey);
+  const ends: PlannedFile[] = [{ key: fromKey, abs: absFrom, expect: raw }];
+  if (!sameFile) ends.push({ key: toKey, abs: dest, expect: existingAtTo });
+  const linked = rewrites.filter((r) => r.count > 0);
+  await preflight(ctx, seq, [
+    ...ends,
+    ...linked.map((r) => ({ key: r.path, abs: join(ctx.vaultRoot, r.path), expect: r.pre })),
+  ]);
+
+  await mkdir(dirname(absTo), { recursive: true });
+  await deps?.beforeRename?.();
+  let checking = fromKey;
+  try {
+    await renameWithRetry(absFrom, dest, {
+      ...deps?.renameRetry,
+      renameFn: deps?.renameFn,
+      check: () => {
+        for (const { key, abs, expect } of ends) {
+          checking = key;
+          recheck(abs, expect);
+        }
+      },
+    });
+  } catch (err) {
+    if (!(err instanceof WriteConflictError)) throw err;
+    throw await stopped(ctx, seq, [checking], [], []);
+  }
+  const written = [fromKey, toKey];
 
   // Drop the old entry. removeDoc clears the moved note's own outgoing refs
   // first, while that entry is still readable. Inbound refs stay under the
@@ -196,20 +241,35 @@ export async function moveNote(
   let notesRewritten = 0;
   let linksRewritten = 0;
 
-  for (const { path, content, count } of rewrites) {
+  // The linker that changed since the pre-flight. Nothing is written after it,
+  // but the loop goes on: the note has moved, so every linker's backlinks
+  // still need the new resolution.
+  let conflict: string | undefined;
+
+  for (const { path, pre, content, count } of rewrites) {
+    let landed = false;
+    if (count > 0 && conflict === undefined) {
+      try {
+        await atomicWrite(join(ctx.vaultRoot, path), content, { ...deps, expect: pre });
+        landed = true;
+        written.push(path);
+      } catch (err) {
+        if (!(err instanceof WriteConflictError)) throw err;
+        conflict = path;
+      }
+    }
     const doc = ctx.notes.get(path);
-    if (doc === undefined) continue;
+    if (doc === undefined && !landed) continue;
     // Re-register this note's backlinks against post-move resolution even
     // when nothing was rewritten (basename links now resolve to the new
     // path); remove reads the old raw, so call it before updating the entry.
     removeNoteBacklinks(ctx, path, maps);
-    if (count > 0) {
-      await atomicWrite(join(ctx.vaultRoot, path), content);
+    if (landed) {
       const admitted = upsertDoc(ctx, buildDoc(path, content));
       notesRewritten++;
       linksRewritten += count;
       if (admitted) addNoteBacklinks(ctx, path, content, maps);
-    } else {
+    } else if (doc !== undefined) {
       addNoteBacklinks(ctx, path, doc.raw, maps);
     }
   }
@@ -229,6 +289,11 @@ export async function moveNote(
 
   // Nothing resolves to the old path anymore — drop the stale key.
   clearInboundBacklinks(ctx, fromKey);
+
+  if (conflict !== undefined) {
+    const notWritten = linked.map((r) => r.path).filter((p) => !written.includes(p));
+    throw await stopped(ctx, seq, [conflict], written, notWritten);
+  }
 
   const result: MoveNoteResult = {
     from: fromKey,
