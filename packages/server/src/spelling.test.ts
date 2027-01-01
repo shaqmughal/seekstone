@@ -190,6 +190,12 @@ describe('scope globs and spelling', () => {
     // A decomposed letter in a character class.
     ['![E\u0301]cole/**', '\u00c9cole/x.md'],
     ['![E\u0301]cole/**', 'e\u0301cole/x.md'],
+    // Long s folds to s, alone or at either end of a range.
+    ['![\u017f]ecret/**', 'Secret/x.md'],
+    ['![\u017f]ecret/**', 'secret/x.md'],
+    ['![\u017f-\u0180]ecret/**', 'secret/x.md'],
+    ['![\u0170-\u017f]ecret/**', 'secret/x.md'],
+    ['![\u0170-\u017f]ecret/**', '\u0179ecret/x.md'],
   ])('%s hides %s', (globs, path) => expect(isReadable(read(globs), path)).toBe(false));
 
   it.each([
@@ -207,6 +213,7 @@ describe('scope globs and spelling', () => {
     ['Notes/[[:upper:]]*/!(Private)/**', 'Notes/Zebra/Open/a.md'],
     ['Notes/[Z-_]*/!(Private)/**', 'Notes/Zebra/Open/a.md'],
     ['Notes/[A-Z]*/!(Private)/**', 'Notes/Zebra/Open/a.md'],
+    ['![\u017f]ecret/**', 'Open/x.md'],
   ])('%s still shows %s', (globs, path) => expect(isReadable(read(globs), path)).toBe(true));
 
   it('an allow-list keeps its exact spelling', () => {

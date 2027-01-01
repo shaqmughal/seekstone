@@ -119,16 +119,29 @@ const compile = (glob: string | string[], nocase = false) =>
   picomatch(glob, { dot: true, nocase });
 
 /**
- * A matcher for folded paths. Folding a character class would change what it
- * means (`\W`, `[[:upper:]]`) or break it (`[Z-_]`), so those are only composed
- * (NFC) and match in any case.
+ * A character class for folded paths. Folding it would change what it means
+ * (`\W`, `[[:upper:]]`) or break it (`[Z-_]`), so it stays as written, composed
+ * (NFC), and is matched in any case. A letter that case alone doesn't reach
+ * (`ſ` and `s`) gains its folded form, beside any range it is part of. A negated
+ * class doesn't, which hides more and never less.
  */
+function foldClass(part: string): string {
+  const cls = part.normalize('NFC');
+  if (/^(?:\\|\[[!^])/.test(cls)) return cls;
+  return cls.replace(/(-)?([\u0080-\u{10ffff}])(?=(-)?)/gu, (m, before, char, after) => {
+    const folded = foldSpelling(char);
+    if (folded === char || [...folded].length !== 1) return m;
+    return after && !before ? folded + char : m + folded;
+  });
+}
+
+/** A matcher for folded paths. */
 const compileFolded = (globs: string[]) =>
   compile(
     globs.map((glob) =>
       glob
         .split(/(\\[DWSB]|(?<!\\)\[\^?\]?(?:\\.|\[:\w+:\]|[^\]\\])*\])/)
-        .map((part, i) => (i % 2 === 1 ? part.normalize('NFC') : foldSpelling(part)))
+        .map((part, i) => (i % 2 === 1 ? foldClass(part) : foldSpelling(part)))
         .join(''),
     ),
     true,
