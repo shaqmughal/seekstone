@@ -1063,7 +1063,8 @@ export class Journal {
    * With none, the row becomes a void row. Same rewrite, clean-up and failure
    * handling as `voidEntry`. Returns whether undoing the row would work: false
    * when it couldn't be rewritten, or retention already dropped it or its
-   * pre-images.
+   * pre-images. Pre-images another process just evicted can still count as
+   * stored; undo then refuses with `entry_evicted`.
    */
   async rewriteEntryFiles(seq: number, landed: string[]): Promise<boolean> {
     try {
