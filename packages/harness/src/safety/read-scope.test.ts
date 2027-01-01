@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -43,6 +43,23 @@ describe('read-scope no-leak check', () => {
     expect(await readFile(join(vault, 'Notes', 'Alpha.md'), 'utf8')).toBe(
       '# Alpha\nSome visible text.\n',
     );
+  }, 120_000);
+
+  it('never writes through a linked .seekstone/ or .trash/ in the source vault', async () => {
+    const src = await mkdtemp(join(tmpdir(), 'seekstone-readscope-link-'));
+    const outside = await mkdtemp(join(tmpdir(), 'seekstone-readscope-target-'));
+    try {
+      await mkdir(join(src, '.obsidian'));
+      await writeFile(join(src, 'A.md'), '# A\n', 'utf8');
+      for (const name of ['.seekstone', '.trash']) {
+        await symlink(outside, join(src, name), process.platform === 'win32' ? 'junction' : 'dir');
+      }
+      expect((await runReadScopeCheck(CMD, src)).pass).toBe(true);
+      expect(await readdir(outside)).toEqual([]);
+    } finally {
+      await rm(src, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
   }, 120_000);
 
   it('fails when the server does not scope reads (control: same probes, no SEEKSTONE_READ_PATHS)', async () => {

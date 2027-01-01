@@ -1,5 +1,5 @@
 import { lstat, mkdir, readFile, rm, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { atomicWrite } from '../atomic-write.js';
 import { contentHash } from '../content-hash.js';
@@ -7,8 +7,9 @@ import type { ServerContext } from '../context.js';
 import { addNoteBacklinks, removeNoteBacklinks, restoreInboundRefs } from '../index/backlinks.js';
 import { buildDoc, removeDoc, upsertDoc } from '../index/doc.js';
 import { isVoid, type JournalEntry } from '../journal.js';
-import { assertWritable, isReadable, isWritable, reservedFolder } from '../policy.js';
-import { containVaultPath, keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
+import { assertWritable, canWrite, isWritable, reservedOnDisk } from '../policy.js';
+import { hasDotSegment } from '../symlinks.js';
+import { isVisible, keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
 import { planSessionUndo, respellings, spellingKey, type UndoPlan } from './undo-plan.js';
 
 export const UndoWriteInput = z.object({
@@ -42,14 +43,15 @@ export const UndoWriteInput = z.object({
 });
 export type UndoWriteInput = z.input<typeof UndoWriteInput>;
 
+/** Only `path` is given for a `.trash/` path under a read scope. */
 export interface UndoConflict {
   path: string;
   /** Hash the file had right after the journaled write (null = did not exist). */
-  expectedHash: string | null;
+  expectedHash?: string | null;
   /** Hash the file has now (null = does not exist). */
-  actualHash: string | null;
-  expectedBytes: number | null;
-  actualBytes: number | null;
+  actualHash?: string | null;
+  expectedBytes?: number | null;
+  actualBytes?: number | null;
 }
 
 export interface UndoWriteResult {
@@ -58,7 +60,8 @@ export interface UndoWriteResult {
   /** The journal entry recording this undo — undo it to redo. */
   undoSeq: number;
   tool: string;
-  restored: { path: string; restoredHash: string | null }[];
+  /** No hash for a `.trash/` path under a read scope. */
+  restored: { path: string; restoredHash?: string | null }[];
   /** Conflicts overridden with force: true (their clobbered state is journaled under undoSeq). */
   overrode?: UndoConflict[];
 }
@@ -87,7 +90,7 @@ export async function undoWrite(
 
   // Entries that touched a path outside SEEKSTONE_READ_PATHS are invisible:
   // skipped as "latest", and not found by seq (SHA-291 D3).
-  const visible = ctx.policy.readGlobs ? (p: string) => isReadable(ctx.policy, p) : undefined;
+  const visible = ctx.policy.readGlobs ? (p: string) => isVisible(ctx, p) : undefined;
   let entry: JournalEntry | undefined;
   if (input.seq === undefined) {
     entry = journal.latestUndoable(visible);
@@ -106,12 +109,19 @@ export async function undoWrite(
   // delete_note's move into `.trash/`. `.seekstone/` stays refused.
   for (const f of entry.files) assertWritable(ctx.policy, f.path, ctx.vaultRoot, '.trash');
 
+  // The journal's own `.trash/` paths may be opened here, though no caller's may.
+  const open = (path: string) => resolveVaultPath(ctx, path, '.trash');
+  // Under a read scope they may hold a deleted note the scope hides, so results
+  // name the path without a hash or size.
+  const sealed = (path: string) =>
+    ctx.policy.readGlobs !== undefined && reservedOnDisk(ctx.vaultRoot, path) !== undefined;
+
   // Current state vs. what the journal says the write left behind.
   const current = new Map<string, string | null>();
   const conflicts: UndoConflict[] = [];
   const renamed = new Set<string>();
   for (const f of entry.files) {
-    const abs = resolveVaultPath(ctx, f.path);
+    const abs = open(f.path);
     let cur: string | null = null;
     try {
       cur = await readFile(abs, 'utf8');
@@ -128,13 +138,15 @@ export async function undoWrite(
     current.set(f.path, cur);
     const actualHash = cur === null ? null : contentHash(cur);
     if (actualHash !== f.postHash) {
-      conflicts.push({
-        path: f.path,
-        expectedHash: f.postHash,
-        actualHash,
-        expectedBytes: f.postHash === null ? null : await postBytes(journal, f.postHash),
-        actualBytes: cur === null ? null : Buffer.byteLength(cur, 'utf8'),
-      });
+      if (sealed(f.path)) conflicts.push({ path: f.path });
+      else
+        conflicts.push({
+          path: f.path,
+          expectedHash: f.postHash,
+          actualHash,
+          expectedBytes: f.postHash === null ? null : await postBytes(journal, f.postHash),
+          actualBytes: cur === null ? null : Buffer.byteLength(cur, 'utf8'),
+        });
     }
   }
   if (conflicts.length > 0 && !input.force) {
@@ -173,12 +185,12 @@ export async function undoWrite(
   const removals = entry.files.filter((f) => preimages.get(f.path) == null);
   const restores = entry.files.filter((f) => preimages.get(f.path) != null);
   const removedKeys: string[] = [];
-  for (const f of removals) removedKeys.push(await indexKey(ctx, resolveVaultPath(ctx, f.path)));
-  const remove = (f: { path: string }) => rm(resolveVaultPath(ctx, f.path), { force: true });
+  for (const f of removals) removedKeys.push(await indexKey(ctx, open(f.path)));
+  const remove = (f: { path: string }) => rm(open(f.path), { force: true });
   for (const f of removals) if (renamed.has(f.path)) await remove(f);
   const restored = new Set<string>();
   for (const f of restores) {
-    const abs = resolveVaultPath(ctx, f.path);
+    const abs = open(f.path);
     await mkdir(dirname(abs), { recursive: true });
     await atomicWrite(abs, preimages.get(f.path) as string);
     const id = await fileId(abs);
@@ -190,7 +202,7 @@ export async function undoWrite(
     // removed, `x.md` restored). Removing it would delete what was restored.
     // Same file and same key, so a filesystem that reports inode 0 for every
     // file can't make two notes look like one.
-    const abs = resolveVaultPath(ctx, f.path);
+    const abs = open(f.path);
     const id = await fileId(abs);
     if (id !== undefined && restored.has(`${id}\0${await indexKey(ctx, abs)}`)) continue;
     await remove(f);
@@ -203,8 +215,8 @@ export async function undoWrite(
     const pre = preimages.get(f.path) as string;
     // A note put back into .trash/ stays out of the index, as the walker
     // and watcher leave it out.
-    if (f.path.endsWith('.md') && reservedFolder(f.path, ctx.vaultRoot) === undefined) {
-      const key = await indexKey(ctx, resolveVaultPath(ctx, f.path));
+    if (f.path.endsWith('.md') && reservedOnDisk(ctx.vaultRoot, f.path) === undefined) {
+      const key = await indexKey(ctx, open(f.path));
       // A note back under a key the index doesn't hold or park (the old name
       // of a move) takes its inbound refs from the linking notes' text.
       const relink = !ctx.notes.has(key) && ctx.parkedPaths?.has(key) !== true;
@@ -221,6 +233,7 @@ export async function undoWrite(
     undoSeq: undoEntry.seq,
     tool: entry.tool,
     restored: entry.files.map((f) => {
+      if (sealed(f.path)) return { path: f.path };
       const pre = preimages.get(f.path) ?? null;
       return { path: f.path, restoredHash: pre === null ? null : contentHash(pre) };
     }),
@@ -241,7 +254,7 @@ export async function undoSession(
   if (input.seq !== undefined) throw new Error('Pass seq or session, not both.');
   const journal = await openJournal(ctx);
   const all = journal.since(0);
-  const visible = (p: string) => isReadable(ctx.policy, p);
+  const visible = (p: string) => !ctx.policy.readGlobs || isVisible(ctx, p);
   // Only rows list_writes shows name or count a session; hidden ones still go to the planner.
   const listed = (e: JournalEntry) => !isVoid(e) && e.files.every((f) => visible(f.path));
   // `last` skips rows from before sessions were recorded (they have none).
@@ -255,7 +268,11 @@ export async function undoSession(
   if (id === undefined) throw new Error('No earlier session has writes in the journal.');
   // Void rows stay in: one may carry the session's start mark (no files, so no groups).
   // `./A.md` and `A.md` are one file, so paths are planned in their normal form.
-  const norm = (p: string) => vaultRelative(ctx.vaultRoot, containVaultPath(ctx.vaultRoot, p));
+  // One journaled as absolute before the vault moved is outside it now; an error
+  // here could name a hidden note, so it is planned as unwritable instead.
+  const norm = (p: string) => vaultRelative(ctx.vaultRoot, resolve(ctx.vaultRoot, p));
+  const scoped = ctx.policy.readGlobs !== undefined || ctx.policy.writeGlobs !== undefined;
+  const inVault = (p: string) => p !== '..' && !p.startsWith('../') && !isAbsolute(p);
   const entries = all
     .filter((e) => e.session === id)
     .map((e) => ({ ...e, files: e.files.map((f) => ({ ...f, path: norm(f.path) })) }));
@@ -273,7 +290,7 @@ export async function undoSession(
   await Promise.all(
     [...paths].map(async (p) => {
       try {
-        current.set(p, contentHash(await readFile(resolveVaultPath(ctx, p), 'utf8')));
+        current.set(p, contentHash(await readFile(resolveVaultPath(ctx, p, '.trash'), 'utf8')));
       } catch (err) {
         // ENOTDIR: a folder on the way is a file now, so the note is gone too.
         const { code } = err as NodeJS.ErrnoException;
@@ -294,7 +311,15 @@ export async function undoSession(
     respelled: (p) => respelled.has(p),
     blocked: (p) => blocked.has(p),
     visible,
-    writable: (p) => isWritable(ctx.policy, p),
+    // What undoing the write would check, so the plan never promises a refused restore.
+    // An indexed note crosses no link (see resolveVaultPath), so without a scope
+    // it skips the disk lookups, which are slow on Windows. A scope needs them:
+    // the index may spell a folder as the glob does, not as the disk does.
+    writable: (p) =>
+      inVault(p) &&
+      (!scoped && ctx.notes.has(p) && !hasDotSegment(p)
+        ? isWritable(ctx.policy, p)
+        : canWrite(ctx.policy, p, ctx.vaultRoot, '.trash')),
   });
   const client = entries.findLast((e) => listed(e) && typeof e.client === 'string')?.client ?? null;
   const writes = entries.filter(listed).length;
@@ -385,10 +410,10 @@ async function renamedAway(
   entry: JournalEntry,
   path: string,
 ): Promise<string | undefined> {
-  const key = await indexKey(ctx, resolveVaultPath(ctx, path));
+  const key = await indexKey(ctx, resolveVaultPath(ctx, path, '.trash'));
   for (const g of entry.files) {
     if (g.path === path || g.postHash === null) continue;
-    if ((await indexKey(ctx, resolveVaultPath(ctx, g.path))) === key) return g.path;
+    if ((await indexKey(ctx, resolveVaultPath(ctx, g.path, '.trash'))) === key) return g.path;
   }
   return undefined;
 }

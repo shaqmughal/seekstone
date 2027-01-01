@@ -57,9 +57,11 @@ export async function moveNote(
   // Parse here (not only in dispatch) so defaults like rewriteLinks apply to
   // direct callers too — same pattern as periodic_note.
   const input = MoveNoteInput.parse(rawInput);
-  // A source in .trash/ is a restore of a deleted note, so it is allowed; the
+  // A source in .trash/ is a restore of a deleted note, so it is allowed unless
+  // a read scope is set: the note may come from a folder the scope hides. The
   // destination may not be in .trash/ and neither end may be in .seekstone/.
-  assertWritable(ctx.policy, input.from, ctx.vaultRoot, '.trash');
+  const restore = ctx.policy.readGlobs === undefined ? '.trash' : undefined;
+  assertWritable(ctx.policy, input.from, ctx.vaultRoot, restore);
   assertWritable(ctx.policy, input.to, ctx.vaultRoot);
   const absFrom = resolveVaultPath(ctx, input.from);
   const absTo = resolveVaultPath(ctx, input.to);
@@ -92,7 +94,7 @@ export async function moveNote(
   // respelled name that the filesystem folds onto an existing entry becomes
   // that entry's name. Names are matched by directory entry, never by inode,
   // so a hard link stays a note of its own. An exact indexed key costs nothing.
-  const fromKey = await entryKey(ctx, absFrom, '.trash');
+  const fromKey = await entryKey(ctx, absFrom, restore);
   const givenKey = vaultRelative(ctx.vaultRoot, absTo);
   let toKey = givenKey;
   // The existing entry `to` overwrites, if any.

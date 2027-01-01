@@ -1,3 +1,4 @@
+import { isAbsolute, resolve, sep } from 'node:path';
 import { type AuditFile, type AuditRecord, classifyError } from './audit.js';
 import type { ServerContext } from './context.js';
 import type { Logger } from './log.js';
@@ -31,6 +32,7 @@ import { SearchInput, search } from './tools/search.js';
 import { UndoWriteInput, undoSession, undoWrite } from './tools/undo_write.js';
 import { UpdateTaskInput, updateTask } from './tools/update_task.js';
 import { VaultStatsInput, vaultStats } from './tools/vault_stats.js';
+import { vaultRelative } from './vault-path.js';
 
 export type ToolResult = {
   content: { type: 'text'; text: string }[];
@@ -143,6 +145,31 @@ function resultBytes(r: ToolResult): number {
   return n;
 }
 
+/** How to get a trashed note back. Under a read scope no tool can open `.trash/`. */
+function restoreHint(ctx: ServerContext): string {
+  if (!ctx.policy.readGlobs) return 'restore by moving it back';
+  return ctx.journal ? 'restore with undo_write' : 'restore it outside Seekstone';
+}
+
+/**
+ * A write tool's arguments with absolute paths into the vault made relative.
+ * The index and the journal name notes that way, so an absolute path would be
+ * added as a second note. Paths outside the vault are left to be refused.
+ */
+function vaultRelativeArgs(vaultRoot: string, args: unknown): unknown {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return args;
+  const out: Record<string, unknown> = { ...args };
+  for (const key of ['path', 'from', 'to']) {
+    const value = out[key];
+    if (typeof value !== 'string' || !isAbsolute(value)) continue;
+    const abs = resolve(value);
+    if (abs.startsWith(vaultRoot.endsWith(sep) ? vaultRoot : vaultRoot + sep)) {
+      out[key] = vaultRelative(vaultRoot, abs);
+    }
+  }
+  return out;
+}
+
 /**
  * Route a tool call to its handler, logging the outcome. Returns an MCP tool
  * result; failures are converted to `{ isError: true }` (never thrown) so the
@@ -190,7 +217,8 @@ export async function dispatch(
   const seqBefore = ctx.journal?.lastSeq ?? 0;
   const ts = new Date().toISOString();
   try {
-    const { audit: detail, ...ran } = await run(ctx, name, args);
+    const input = WRITE_TOOLS.has(name) ? vaultRelativeArgs(ctx.vaultRoot, args) : args;
+    const { audit: detail, ...ran } = await run(ctx, name, input);
     // History off because of a symlink (SHA-575): every write says so.
     const result =
       ctx.historyOffReason !== undefined &&
@@ -384,7 +412,7 @@ async function run(ctx: ServerContext, name: string, args: unknown): Promise<Too
       const input = DeleteNoteInput.parse(args);
       const result = await deleteNote(ctx, input);
       const text = result.trashedTo
-        ? `Moved ${result.path} to ${result.trashedTo} (recoverable — restore by moving it back). contentHash: ${result.contentHash}`
+        ? `Moved ${result.path} to ${result.trashedTo} (recoverable — ${restoreHint(ctx)}). contentHash: ${result.contentHash}`
         : `Permanently deleted ${result.path}.`;
       const audit: Record<string, unknown> = {
         path: result.path,

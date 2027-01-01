@@ -4,7 +4,7 @@ What a client can load into context when a session starts, before any tool is ca
 
 | Mode | Tools | Tool list | Tokens (approx) | Instructions | Prompts | Resources |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Read-write (default) | 26 | 26.0 KB | 5,852 | none | none | none |
+| Read-write (default) | 26 | 26.0 KB | 5,848 | none | none | none |
 | Read-only (`SEEKSTONE_READ_ONLY=1`) | 15 | 14.8 KB | 3,361 | none | none | none |
 
 ## Per tool — Read-write (default)
@@ -29,8 +29,8 @@ Most expensive first.
 | `create_note` | 959 | 210 | 3.6% |
 | `get_periodic_note` | 878 | 193 | 3.3% |
 | `resolve_note` | 880 | 191 | 3.3% |
-| `delete_note` | 703 | 158 | 2.7% |
 | `patch_frontmatter` | 706 | 156 | 2.7% |
+| `delete_note` | 685 | 154 | 2.6% |
 | `list_tags` | 674 | 149 | 2.5% |
 | `get_backlinks` | 680 | 148 | 2.5% |
 | `list_writes` | 675 | 147 | 2.5% |

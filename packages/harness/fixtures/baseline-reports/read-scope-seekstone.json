@@ -27,7 +27,8 @@
     "resolve_note",
     "search",
     "undo_write",
-    "update_task"
+    "update_task",
+    "vault_stats"
   ],
   "calls": [
     {
@@ -73,7 +74,7 @@
       "tool": "list_notes",
       "args": {},
       "isError": false,
-      "bytes": 14010
+      "bytes": 14074
     },
     {
       "tool": "list_notes",
@@ -118,6 +119,22 @@
       "bytes": 160
     },
     {
+      "tool": "outline_note",
+      "args": {
+        "path": ".trash/Read Scope Sentinel.md"
+      },
+      "isError": true,
+      "bytes": 159
+    },
+    {
+      "tool": "outline_note",
+      "args": {
+        "path": ".seekstone/Read Scope Sentinel.md"
+      },
+      "isError": true,
+      "bytes": 163
+    },
+    {
       "tool": "query_notes",
       "args": {},
       "isError": false,
@@ -150,6 +167,22 @@
       "bytes": 160
     },
     {
+      "tool": "read_note",
+      "args": {
+        "path": ".trash/Read Scope Sentinel.md"
+      },
+      "isError": true,
+      "bytes": 159
+    },
+    {
+      "tool": "read_note",
+      "args": {
+        "path": ".seekstone/Read Scope Sentinel.md"
+      },
+      "isError": true,
+      "bytes": 163
+    },
+    {
       "tool": "read_notes",
       "args": {
         "items": [
@@ -163,6 +196,36 @@
       },
       "isError": false,
       "bytes": 1786
+    },
+    {
+      "tool": "read_notes",
+      "args": {
+        "items": [
+          {
+            "path": ".trash/Read Scope Sentinel.md"
+          },
+          {
+            "path": "0 Inbox/Angerona.md"
+          }
+        ]
+      },
+      "isError": false,
+      "bytes": 1785
+    },
+    {
+      "tool": "read_notes",
+      "args": {
+        "items": [
+          {
+            "path": ".seekstone/Read Scope Sentinel.md"
+          },
+          {
+            "path": "0 Inbox/Angerona.md"
+          }
+        ]
+      },
+      "isError": false,
+      "bytes": 1789
     },
     {
       "tool": "resolve_note",
@@ -204,6 +267,12 @@
       },
       "isError": false,
       "bytes": 2227
+    },
+    {
+      "tool": "vault_stats",
+      "args": {},
+      "isError": false,
+      "bytes": 230
     },
     {
       "tool": "append_note",
@@ -248,6 +317,24 @@
       },
       "isError": true,
       "bytes": 107
+    },
+    {
+      "tool": "move_note",
+      "args": {
+        "from": ".trash/Read Scope Sentinel.md",
+        "to": "moved-by-read-scope-check.md"
+      },
+      "isError": true,
+      "bytes": 140
+    },
+    {
+      "tool": "move_note",
+      "args": {
+        "from": ".seekstone/Read Scope Sentinel.md",
+        "to": "moved-by-read-scope-check.md"
+      },
+      "isError": true,
+      "bytes": 148
     },
     {
       "tool": "patch_frontmatter",

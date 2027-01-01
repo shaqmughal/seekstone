@@ -384,7 +384,7 @@ export const ALL_TOOLS = [
     name: 'delete_note',
     annotations: DESTRUCTIVE_WRITE_ANNOTATIONS,
     description:
-      'Delete a note. By default it is moved to the vault .trash/ folder (recoverable by moving it back); pass permanent: true to remove it outright.',
+      'Delete a note. By default it is moved to the vault .trash/ folder (recoverable); pass permanent: true to remove it outright.',
     inputSchema: {
       type: 'object',
       properties: {
