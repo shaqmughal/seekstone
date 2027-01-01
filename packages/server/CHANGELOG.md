@@ -1,5 +1,18 @@
 # seekstone
 
+## 0.31.0
+
+### Minor Changes
+
+- 2d43b11: `undo_write` can preview reverting everything one server session wrote (`session` with `dryRun: true`).
+
+### Patch Changes
+
+- 4c5c341: Update `chokidar` to 6.0.1.
+- bb60238: A write that fails after it was journaled (for example because the note changed on disk) no longer evicts older undo history under `SEEKSTONE_HISTORY_MAX_SIZE` to make room for its own pre-images during its own commit. A write's own pre-images now count toward the size cap from the next write on, so stored history can exceed the cap by one write's pre-images until then, and that next write evicts what is owed even if it fails.
+- 8774705: Tools no longer read files in `.seekstone/` by path. While `SEEKSTONE_READ_PATHS` is set they don't read `.trash/` either, so a deleted note is restored with `undo_write` instead of `move_note`.
+- 8774705: `!` exclusions in `SEEKSTONE_READ_PATHS` and `SEEKSTONE_WRITE_PATHS` now match a path in any letter case or Unicode form. On a case-sensitive disk, `!Journal/**` also excludes a separate `journal/` folder. Folder names inside braces or after a wildcard, as in `{journal,inbox}/**`, must now match the spelling on disk. A write scope now accepts an absolute path to a note inside it, and a write by absolute path updates the existing index entry instead of adding a second one.
+
 ## 0.30.1
 
 ### Patch Changes
