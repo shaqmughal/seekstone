@@ -157,7 +157,7 @@ function restoreHint(ctx: ServerContext): string {
  * added as a second note. Paths outside the vault are left to be refused.
  */
 function vaultRelativeArgs(vaultRoot: string, args: unknown): unknown {
-  if (typeof args !== 'object' || args === null) return args;
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return args;
   const out: Record<string, unknown> = { ...args };
   for (const key of ['path', 'from', 'to']) {
     const value = out[key];

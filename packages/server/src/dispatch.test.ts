@@ -158,6 +158,13 @@ describe('dispatch', () => {
   });
 });
 
+it('refuses an array as the arguments of a write tool', async () => {
+  const { logger } = recordingLogger();
+  const res = await dispatch(ctx, 'undo_write', [], logger);
+  expect(res.isError).toBe(true);
+  expect(res.content[0]?.text).toContain('expected object');
+});
+
 describe('dispatch — read-only mode', () => {
   const roCtx = (): ServerContext => ({ ...ctx, policy: { readOnly: true } });
 

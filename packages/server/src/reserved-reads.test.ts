@@ -208,8 +208,9 @@ describe('undo under a read scope', () => {
     vi.mocked(diskSpelling).mockImplementation((root, abs) =>
       disk(root, abs)?.replace(/^TRASH~1(?=\/)/, '.trash'),
     );
-    // Stands in for a Windows short name: a folder the mock reports as .trash.
-    await mkdir(at('TRASH~1'));
+    // On Windows this is already the short name of .trash. Elsewhere it is a
+    // folder the mock reports as .trash.
+    await mkdir(at('TRASH~1'), { recursive: true });
     await writeFile(at('TRASH~1/s.md'), MARK, 'utf8');
     const before = await open(PERMISSIVE_POLICY);
     const moved = await call(before, 'move_note', { from: 'TRASH~1/s.md', to: 'S.md' });

@@ -120,15 +120,15 @@ const compile = (glob: string | string[], nocase = false) =>
 
 /**
  * A matcher for folded paths. Folding a character class would change what it
- * means (`\W`, `[[:upper:]]`) or break it (`[Z-_]`), so those stay as written
- * and match in any case.
+ * means (`\W`, `[[:upper:]]`) or break it (`[Z-_]`), so those are only composed
+ * (NFC) and match in any case.
  */
 const compileFolded = (globs: string[]) =>
   compile(
     globs.map((glob) =>
       glob
         .split(/(\\[DWSB]|(?<!\\)\[\^?\]?(?:\\.|\[:\w+:\]|[^\]\\])*\])/)
-        .map((part, i) => (i % 2 === 1 ? part : foldSpelling(part)))
+        .map((part, i) => (i % 2 === 1 ? part.normalize('NFC') : foldSpelling(part)))
         .join(''),
     ),
     true,

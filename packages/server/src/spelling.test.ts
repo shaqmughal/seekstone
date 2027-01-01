@@ -187,6 +187,9 @@ describe('scope globs and spelling', () => {
     ['![^a-z]*/**', 'Secret/x.md'],
     ['Notes/!(Secret)/**', 'notes/Open/x.md'],
     ['!caf?/**', 'CAFE\u0301/x.md'],
+    // A decomposed letter in a character class.
+    ['![E\u0301]cole/**', '\u00c9cole/x.md'],
+    ['![E\u0301]cole/**', 'e\u0301cole/x.md'],
   ])('%s hides %s', (globs, path) => expect(isReadable(read(globs), path)).toBe(false));
 
   it.each([

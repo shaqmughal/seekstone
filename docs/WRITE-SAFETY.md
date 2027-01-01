@@ -320,13 +320,14 @@ one. A path is writable only if it is also readable; writes are checked before
 the path is resolved, so a refused write reveals nothing about what exists.
 Write-history entries that touched a hidden path are left out of `list_writes`
 and reported as not found by `undo_write` (they stay in the journal and come
-back if the scope is widened). Both go by the path as it was journaled. A session
-undo preview never names a path hidden that way or counts such an entry, but if
-the entry also touched visible paths, it lists those as skipped with
-`out_of_scope`, so the plan doesn't look complete. Two consequences to know: moving a visible note does not rewrite links inside
-hidden notes, since that would write to files the agent can't see, and a
-periodic-note template outside the scope is treated as missing (boot logs a
-warning for this and for write globs that reach outside the read scope).
+back if the scope is widened). Both go by the path as it was journaled. A
+session undo preview never names a path hidden that way or counts such an
+entry, but if the entry also touched visible paths, it lists those as skipped
+with `out_of_scope`, so the plan doesn't look complete. Two consequences to
+know: moving a visible note does not rewrite links inside hidden notes, since
+that would write to files the agent can't see, and a periodic-note template
+outside the scope is treated as missing (boot logs a warning for this and for
+write globs that reach outside the read scope).
 
 - Enforced by: [`policy.ts`](../packages/server/src/policy.ts),
   [`dispatch.ts`](../packages/server/src/dispatch.ts) (`WRITE_TOOLS`),
