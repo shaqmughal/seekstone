@@ -153,7 +153,9 @@ fails (§7). On Windows, a rename that finds the note locked by another
 program is retried for up to about 1.3 s, and the re-check runs again before
 each retry, since the program holding the note may be saving it. A re-check
 whose read hits the same lock waits and reads again within that 1.3 s; the
-rename only ever follows a read that matched. The other
+rename only ever follows a read that matched. `move_note` and
+`rename_heading` check every file they touch the same way, and all of them
+once more before the first change (SHA-673, §7). The other
 write tools don't re-check yet. The re-check is a read and a compare, not a
 lock, so a save that lands between that read and the rename is still
 overwritten.
@@ -228,15 +230,35 @@ holds the text it read, it writes nothing and fails with `hash_conflict` and
 For it, the window left is the re-check itself: the time between reading the
 note again and the rename. For `move_note`, `prevHash` guards the source
 note only. With `overwrite: true`, an existing destination is replaced without
-a hash check; the journal keeps its old content, so `undo_write` can bring it
-back.
+a `prevHash` check; the journal keeps its old content, so `undo_write` can
+bring it back.
+
+`move_note` and `rename_heading` change several files, so they check in two
+steps (SHA-673), with or without `prevHash`. After the journal commit and
+before any file changes, they read every file they are about to touch and
+compare it with what the write is based on: the note, `move_note`'s destination
+(or that nothing is there), and each linking note whose links change. A link
+rewrite is based on the index's copy of the linking note, so this also catches
+a note the file watcher hasn't re-read yet, and one that was deleted. If
+anything differs, no file changes and the call fails with `hash_conflict`,
+`stage: "write"` and `paths`, which lists every changed file. The call works
+again once the watcher has read those files. Then each file is checked again
+right before its own rename. If one changed by then, the write stops there,
+also when its whole folder was renamed or deleted: files already written stay
+written, and the error adds `written` and `notWritten`. Notes in `notWritten`
+still have their old links. `undo_write` on that entry reverts the written
+files (§9), and the audit record lists them as `written`. The window left is
+one read-and-compare per file, as for `append_note`.
 
 - Enforced by: [`content-hash.ts`](../packages/server/src/content-hash.ts),
   checked immediately after the disk read in each of those ten tools.
 - Proven by: [`cas.test.ts`](../packages/server/src/tools/cas.test.ts),
   [`rename_heading.test.ts`](../packages/server/src/tools/rename_heading.test.ts),
   [`periodic_note.test.ts`](../packages/server/src/tools/periodic_note.test.ts)
-  (`append_periodic_note`'s `prevHash`) and the harness `cas-conflict` op — a
+  (`append_periodic_note`'s `prevHash`),
+  [`multi-write.test.ts`](../packages/server/src/tools/multi-write.test.ts)
+  (the two-step check in `move_note` and `rename_heading`) and the harness
+  `cas-conflict` op — a
   stale-hash write, move, or delete after an out-of-band edit must be refused,
   and the out-of-band edit must survive.
 
@@ -438,7 +460,13 @@ deleted. That write then lists, undoes and keeps its `seq` like a failed
 append. If the void row can't be written, the row stays and the server logs a
 warning. `undo_write` then reports a conflict for it, as after a crash before
 the write, unless the outside save matches what the write would have written;
-then it restores. Retention has two caps, and they evict differently. Over
+then it restores. A `move_note` or `rename_heading` that stops before its first
+rename voids its row the same way. One that stops partway (§7) has its row cut
+down to the files that were written, by the same atomic rewrite, so undoing it
+reverts exactly those. If that rewrite fails, the whole row stays, the server
+logs a warning, and `undo_write` reports a conflict for the files that were
+never written. Any other failure partway, such as a full disk, leaves the
+whole row as before. Retention has two caps, and they evict differently. Over
 `SEEKSTONE_HISTORY_MAX_SIZE` (default 50 MB of stored pre-images), the oldest
 entries' pre-images are deleted but their rows stay, listed with
 `undoable: false`; the entry just committed is never evicted this way. Its

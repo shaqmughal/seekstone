@@ -32,7 +32,9 @@ import { writeAll } from './write-all.js';
  * `contentHash`, so a user can verify a record against their vault. When the
  * write journal is on, `files` and `seq` come from the journal entry the call
  * committed (so the audit row indexes straight into `undo_write`); otherwise
- * only the after-hash from the tool result is known.
+ * only the after-hash from the tool result is known. A `hash_conflict` record
+ * with `written` is a multi-file write that stopped partway: those paths did
+ * change. Without `written`, a `hash_conflict` changed nothing.
  *
  * Privacy: records carry paths, hashes, byte counts, and op metadata — never
  * note content, frontmatter values, or search queries. Safe to attach to a

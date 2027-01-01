@@ -65,7 +65,11 @@ export async function atomicWrite(
 ): Promise<void> {
   const tmpPath = tempPathFor(absPath);
   // A failed open created nothing, so it has nothing to clean up.
-  const fh = await openFn(tmpPath, 'wx');
+  const fh = await openFn(tmpPath, 'wx').catch((err: NodeJS.ErrnoException) => {
+    // The note's folder is gone, so the note is too: a conflict (SHA-673).
+    if (typeof expect === 'string' && isMissing(err)) recheck(absPath, expect);
+    throw err;
+  });
   try {
     try {
       await fh.writeFile(content, 'utf8');
@@ -92,12 +96,15 @@ export async function atomicWrite(
  * for null, doesn't exist). A match costs a read and a compare, no hash.
  * Sync, as in the journal: an async read costs four thread-pool round trips.
  */
-function recheck(absPath: string, expect: string | null): void {
+export function recheck(absPath: string, expect: string | null): void {
   let actual: string | null;
   try {
     actual = readFileSync(absPath, 'utf8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    // A parent that became a file means the note is gone, but it doesn't leave
+    // room for a new one: with no file expected, that error stands.
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && !(expect !== null && isMissing(err))) throw err;
     actual = null;
   }
   const same =
@@ -106,6 +113,12 @@ function recheck(absPath: string, expect: string | null): void {
       : actual.length === expect.length && actual === expect;
   if (same) return;
   throw new WriteConflictError(absPath, actual === null ? null : contentHash(actual));
+}
+
+/** No file at a path: nothing there, or a parent that is no longer a folder. */
+function isMissing(err: unknown): boolean {
+  const { code } = err as NodeJS.ErrnoException;
+  return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
 /** Longest file name, in bytes, that ext4, APFS and NTFS all accept. */
@@ -178,17 +191,31 @@ export interface RenameRetryDeps {
 export async function renameWithRetry(
   from: string,
   to: string,
+  { platform, renameFn = rename, sleep, check }: RenameRetryDeps = {},
+): Promise<void> {
+  await retryLocked(
+    async () => {
+      check?.();
+      await renameFn(from, to);
+    },
+    { platform, sleep },
+  );
+}
+
+/**
+ * Run `fn`, again with short backoff while it fails with a Windows lock code.
+ * Any other error, platform or a lock that outlasts the backoff throws as is.
+ */
+export async function retryLocked(
+  fn: () => void | Promise<void>,
   {
     platform = process.platform,
-    renameFn = rename,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
-    check,
-  }: RenameRetryDeps = {},
+  }: Pick<RenameRetryDeps, 'platform' | 'sleep'> = {},
 ): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
-      check?.();
-      await renameFn(from, to);
+      await fn();
       return;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code ?? '';

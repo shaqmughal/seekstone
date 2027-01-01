@@ -1,6 +1,8 @@
 import { isAbsolute, resolve, sep } from 'node:path';
 import { type AuditFile, type AuditRecord, classifyError } from './audit.js';
+import { PartialWriteError } from './content-hash.js';
 import type { ServerContext } from './context.js';
+import type { JournalEntry } from './journal.js';
 import type { Logger } from './log.js';
 import { AppendNoteInput, appendNote } from './tools/append_note.js';
 import { ContextPackInput, contextPack } from './tools/context_pack.js';
@@ -252,15 +254,32 @@ export async function dispatch(
       isError: true,
     };
     if (!isWrite) return failed;
-    return audit(ctx, log, failed, {
+    const partial = err instanceof PartialWriteError ? err : undefined;
+    const rec: AuditRecord = {
       v: 1,
       ts,
       tool: name,
       ...classifyError(message),
       durationMs,
       ...pathMeta(meta),
-    });
+      // After pathMeta: a partial record's seq comes only from the journal.
+      ...(partial && { seq: undefined, ...partialFiles(ctx, partial) }),
+    };
+    return audit(ctx, log, failed, rec, partial);
   }
+}
+
+/**
+ * What a write that stopped partway did change: the paths, plus seq and hashes
+ * from its own journal row when the journal is on. The row can still list files
+ * that weren't written if it couldn't be cut down, so those are left out.
+ */
+function partialFiles(ctx: ServerContext, err: PartialWriteError): Record<string, unknown> {
+  const { written, seq } = err;
+  const entry = seq === undefined ? undefined : ctx.journal?.get(seq);
+  if (entry === undefined) return { written };
+  const landed = { ...entry, files: entry.files.filter((f) => written.includes(f.path)) };
+  return { written, ...entryFiles(landed) };
 }
 
 /** Append a warning as the final line of a result's text. */
@@ -278,6 +297,18 @@ function pathMeta(meta: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
+/** A journal row as an audit record's `seq` and `files`. */
+function entryFiles(entry: JournalEntry): { seq: number; files: AuditFile[] } {
+  return {
+    seq: entry.seq,
+    files: entry.files.map((f) => ({
+      path: f.path,
+      hashBefore: f.preHash,
+      hashAfter: f.postHash,
+    })),
+  };
+}
+
 /**
  * The hash-pair spine of an ok record: files + seq from the journal entry
  * this call committed; with the journal off, only the after-hash the tool
@@ -290,14 +321,7 @@ function journalFiles(
 ): { seq?: number; files?: AuditFile[] } {
   const entry = ctx.journal?.since(seqBefore).at(-1);
   if (entry !== undefined) {
-    return {
-      seq: entry.seq,
-      files: entry.files.map((f) => ({
-        path: f.path,
-        hashBefore: f.preHash,
-        hashAfter: f.postHash,
-      })),
-    };
+    return entryFiles(entry);
   }
   if (typeof detail.path === 'string' && typeof detail.contentHash === 'string') {
     return { files: [{ path: detail.path, hashAfter: detail.contentHash }] };
@@ -308,9 +332,16 @@ function journalFiles(
 /**
  * Append the record when auditing is on. A failed append turns the (already
  * completed) call into a structured audit_failed error so an unauditable
- * write is never reported as a clean success.
+ * write is never reported as a clean success. For a write that stopped
+ * `partial`ly, the error keeps what was and wasn't written as `conflict`.
  */
-function audit(ctx: ServerContext, log: Logger, result: ToolResult, rec: AuditRecord): ToolResult {
+function audit(
+  ctx: ServerContext,
+  log: Logger,
+  result: ToolResult,
+  rec: AuditRecord,
+  partial?: PartialWriteError,
+): ToolResult {
   if (!ctx.audit) return result;
   try {
     ctx.audit.record(rec);
@@ -318,6 +349,11 @@ function audit(ctx: ServerContext, log: Logger, result: ToolResult, rec: AuditRe
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     log.error('audit write failed', { tool: rec.tool, error: message });
+    const ran = partial
+      ? 'stopped partway, see `conflict`'
+      : rec.outcome === 'ok'
+        ? 'DID complete'
+        : 'did not run';
     return {
       content: [
         {
@@ -326,9 +362,8 @@ function audit(ctx: ServerContext, log: Logger, result: ToolResult, rec: AuditRe
             error: 'audit_failed',
             tool: rec.tool,
             outcome: rec.outcome,
-            hint: `The audit record could not be written (${message}). The vault operation itself ${
-              rec.outcome === 'ok' ? 'DID complete' : 'did not run'
-            }; fix SEEKSTONE_AUDIT_FILE before continuing.`,
+            ...(partial && { conflict: JSON.parse(partial.message) }),
+            hint: `The audit record could not be written (${message}). The vault operation itself ${ran}; fix SEEKSTONE_AUDIT_FILE before continuing.`,
           })}`,
         },
       ],

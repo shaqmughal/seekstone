@@ -3,13 +3,14 @@ import { join } from 'node:path';
 import { parseFrontmatter } from '@seekstone/core/frontmatter';
 import { buildOutline } from '@seekstone/core/outline';
 import { z } from 'zod';
-import { atomicWrite } from '../atomic-write.js';
+import { type AtomicWriteDeps, atomicWrite, WriteConflictError } from '../atomic-write.js';
 import { assertHashMatch, contentHash } from '../content-hash.js';
 import type { ServerContext } from '../context.js';
 import { addNoteBacklinks, removeNoteBacklinks } from '../index/backlinks.js';
 import { buildDoc, upsertDoc } from '../index/doc.js';
 import { cachedResolveMaps } from '../index/generation.js';
 import { type ResolveMaps, resolveLink } from '../index/resolve.js';
+import { preflight, stopped } from '../multi-write.js';
 import { assertWritable, canWrite } from '../policy.js';
 import { resolveVaultPath } from '../vault-path.js';
 import { mapUnfencedLines } from './rewrite_links.js';
@@ -95,9 +96,17 @@ function rewriteHeadingLinks(
   return { content, count };
 }
 
+/**
+ * Rename a heading and the links that point at it. Every file is compared
+ * with what the rename is based on before any file changes, and again right
+ * before it is replaced (SHA-673), so an outside save is kept and reported as
+ * `hash_conflict`. `deps` are `atomicWrite`'s test seams; production callers
+ * pass nothing.
+ */
 export async function renameHeading(
   ctx: ServerContext,
   rawInput: RenameHeadingInput,
+  deps?: AtomicWriteDeps,
 ): Promise<RenameHeadingResult> {
   // Parse here (not only in dispatch) so validation applies to direct callers
   // too — same pattern as move_note.
@@ -191,15 +200,31 @@ export async function renameHeading(
     rewrites.push({ path, pre: doc.raw, content, count });
   }
 
+  let seq: number | undefined;
   if (ctx.journal) {
     const txn = ctx.journal.begin('rename_heading');
     await txn.add(input.path, raw, newRaw);
     for (const r of rewrites) await txn.add(r.path, r.pre, r.content);
-    await txn.commit();
+    seq = (await txn.commit()).seq;
   }
 
+  await preflight(
+    ctx,
+    seq,
+    [
+      { key: input.path, abs: absPath, expect: raw },
+      ...rewrites.map((r) => ({ key: r.path, abs: join(ctx.vaultRoot, r.path), expect: r.pre })),
+    ],
+    deps?.renameRetry,
+  );
+
   const originalFmRegion = raw.slice(0, fm.bodyStart);
-  await atomicWrite(absPath, newRaw);
+  try {
+    await atomicWrite(absPath, newRaw, { ...deps, expect: raw });
+  } catch (err) {
+    if (!(err instanceof WriteConflictError)) throw err;
+    throw await stopped(ctx, seq, [input.path], [], []);
+  }
   const written = await readFile(absPath, 'utf8');
   if (written.slice(0, originalFmRegion.length) !== originalFmRegion) {
     throw new Error('Write-safety violation: frontmatter region changed unexpectedly');
@@ -213,8 +238,15 @@ export async function renameHeading(
   let notesRewritten = selfRewrite.count > 0 ? 1 : 0;
   let linksRewritten = selfRewrite.count;
 
-  for (const { path, content, count } of rewrites) {
-    await atomicWrite(join(ctx.vaultRoot, path), content);
+  for (const [i, { path, pre, content, count }] of rewrites.entries()) {
+    try {
+      await atomicWrite(join(ctx.vaultRoot, path), content, { ...deps, expect: pre });
+    } catch (err) {
+      if (!(err instanceof WriteConflictError)) throw err;
+      const paths = rewrites.map((r) => r.path);
+      const written = [input.path, ...paths.slice(0, i)];
+      throw await stopped(ctx, seq, [path], written, paths.slice(i));
+    }
     // Fragment rewrites change neither link resolution nor line numbers, so
     // the backlink index needs no refresh — only the notes/search entries.
     upsertDoc(ctx, buildDoc(path, content));

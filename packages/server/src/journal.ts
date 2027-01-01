@@ -1054,31 +1054,55 @@ export class Journal {
    * crash between the journal commit and the write (WRITE-SAFETY §9).
    */
   async voidEntry(seq: number): Promise<void> {
+    await this.rewriteEntryFiles(seq, []);
+  }
+
+  /**
+   * Cut row `seq` down to the files in `landed`, for a multi-file write that
+   * stopped partway (SHA-673), so undoing it reverts exactly what was written.
+   * With none, the row becomes a void row. Same rewrite, clean-up and failure
+   * handling as `voidEntry`. Returns whether undoing the row would work: false
+   * when it couldn't be rewritten, or retention already dropped it or its
+   * pre-images. Pre-images another process just evicted can still count as
+   * stored; undo then refuses with `entry_evicted`.
+   */
+  async rewriteEntryFiles(seq: number, landed: string[]): Promise<boolean> {
     try {
-      await this.enqueue(() =>
+      return await this.enqueue(() =>
         this.withLock(async () => {
           // As in `commit`: catch up with other processes first.
           if (!this.lastLineOnDisk()) this.manifestIno = -1;
           await this.load(this.tailBytes > 0);
           const i = this.entries.findIndex((e) => e.seq === seq);
           const row = this.entries[i];
-          if (row === undefined || isVoid(row)) return;
+          if (row === undefined || isVoid(row)) return false;
+          const files = row.files.filter((f) => landed.includes(f.path));
+          if (files.length === row.files.length) return this.isUndoable(row);
           const next = this.entries.slice();
           // Keep the session fields: a session undo finds its rows, and
           // whether compaction dropped its first one, by them.
           const { session, client, sessionStart } = row;
-          next[i] = { ...voidRow(seq, row.ts), session, client, sessionStart };
+          next[i] =
+            files.length > 0
+              ? { ...row, files }
+              : { ...voidRow(seq, row.ts), session, client, sessionStart };
           this.rewriteManifest(next);
           this.entries = next;
           await this.dropOrphanBlobs(row);
+          return files.length > 0 && this.isUndoable(next[i] as JournalEntry);
         }),
       );
     } catch (err) {
       this.manifestIno = -1;
-      this.log?.warn('journal: could not void the row of a write that was not made', {
+      const what =
+        landed.length === 0
+          ? 'void the row of a write that was not made'
+          : 'cut the row of a write that stopped partway';
+      this.log?.warn(`journal: could not ${what}`, {
         seq,
         error: String(err),
       });
+      return false;
     }
   }
 

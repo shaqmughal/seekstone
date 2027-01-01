@@ -259,8 +259,8 @@ describe('moveNote', () => {
 
   // A hard link to the destination is its own note: after the rename it keeps
   // the old inode, so its link is rewritten, whether or not the index holds
-  // the destination (SHA-661). An indexed note missing from disk doesn't fail
-  // the move.
+  // the destination (SHA-661). An indexed note missing from disk stops the move
+  // instead (SHA-673, multi-write.test.ts).
   it.each([
     ['still rewrites a hard link to an indexed destination', true],
     ['rewrites a hard link to an unindexed destination too', false],
@@ -272,7 +272,7 @@ describe('moveNote', () => {
     await writeFile(join(tmpDir, dst), dstRaw, 'utf8');
     await link(join(tmpDir, dst), join(tmpDir, hl));
     seedInto(local, src, 'the moved note');
-    for (const k of [hl, `stale-${hl}`, ...(indexDst ? [dst] : [])]) {
+    for (const k of [hl, ...(indexDst ? [dst] : [])]) {
       seedInto(local, k, dstRaw);
       addNoteBacklinks(local, k, dstRaw);
     }
