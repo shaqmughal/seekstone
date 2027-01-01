@@ -76,9 +76,12 @@ export function parseWritePolicy(env: Record<string, string | undefined>): Write
   return policy;
 }
 
+/** Paths `normalizeRel` would change. Most don't need it, and it is slower than the match. */
+const UNNORMALIZED = /\\|^$|(?:^|\/)(?:\/|\.\.?(?:\/|$))/;
+
 /** Normalize a vault-relative path for glob matching (Windows separators, `./`, `a/../`). */
 function normalizeRel(relPath: string): string {
-  return posix.normalize(relPath.replaceAll('\\', '/'));
+  return UNNORMALIZED.test(relPath) ? posix.normalize(relPath.replaceAll('\\', '/')) : relPath;
 }
 
 /** An absolute path can't be compared with vault-relative globs. */
