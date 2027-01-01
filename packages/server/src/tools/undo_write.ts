@@ -7,7 +7,8 @@ import type { ServerContext } from '../context.js';
 import { addNoteBacklinks, removeNoteBacklinks, restoreInboundRefs } from '../index/backlinks.js';
 import { buildDoc, removeDoc, upsertDoc } from '../index/doc.js';
 import { isVoid, type JournalEntry } from '../journal.js';
-import { assertWritable, canWrite, reservedOnDisk } from '../policy.js';
+import { assertWritable, canWrite, isWritable, reservedOnDisk } from '../policy.js';
+import { hasDotSegment } from '../symlinks.js';
 import { isVisible, keyOnDisk, resolveVaultPath, vaultRelative } from '../vault-path.js';
 import { planSessionUndo, respellings, spellingKey, type UndoPlan } from './undo-plan.js';
 
@@ -310,7 +311,13 @@ export async function undoSession(
     blocked: (p) => blocked.has(p),
     visible,
     // What undoing the write would check, so the plan never promises a refused restore.
-    writable: (p) => inVault(p) && canWrite(ctx.policy, p, ctx.vaultRoot, '.trash'),
+    // An indexed note is stored under that name and crosses no link (see
+    // resolveVaultPath), so it skips the disk lookups, which are slow on Windows.
+    writable: (p) =>
+      inVault(p) &&
+      (ctx.notes.has(p) && !hasDotSegment(p)
+        ? isWritable(ctx.policy, p)
+        : canWrite(ctx.policy, p, ctx.vaultRoot, '.trash')),
   });
   const client = entries.findLast((e) => listed(e) && typeof e.client === 'string')?.client ?? null;
   const writes = entries.filter(listed).length;
