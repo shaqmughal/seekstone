@@ -119,33 +119,32 @@ const compile = (glob: string | string[], nocase = false) =>
   picomatch(glob, { dot: true, nocase });
 
 /**
- * A character class for folded paths. Folding it would change what it means
- * (`\W`, `[[:upper:]]`) or break it (`[Z-_]`), so it stays as written, composed
- * (NFC), and is matched in any case. A letter that case alone doesn't reach
- * (`ſ` and `s`) gains its folded form, beside any range it is part of. A negated
- * class doesn't, which hides more and never less.
+ * `glob` as patterns for folded paths, to match in any case. Folding a
+ * character class would change what it means (`\W`, `[[:upper:]]`) or break it
+ * (`[Z-_]`), so the first pattern only composes it (NFC). When the glob has a
+ * letter in a class that case alone doesn't reach (`ſ` and `s`), a second
+ * pattern adds its folded form. That one can misread a folder named `[École]`,
+ * so callers go by the stricter answer of the two.
  */
-function foldClass(part: string): string {
-  const cls = part.normalize('NFC');
-  if (/^(?:\\|\[[!^])/.test(cls)) return cls;
+function foldedGlobs(glob: string): string[] {
+  const parts = glob.split(/(\\[DWSB]|(?<!\\)\[\^?\]?(?:\\.|\[:\w+:\]|[^\]\\])*\])/);
+  const fold = (cls: (part: string) => string) =>
+    parts.map((part, i) => (i % 2 === 1 ? cls(part) : foldSpelling(part))).join('');
+  const composed = fold((part) => part.normalize('NFC'));
+  const widened = fold((part) => widenClass(part.normalize('NFC')));
+  return widened === composed ? [composed] : [composed, widened];
+}
+
+/** Add the folded form of each letter, beside any range it is part of. */
+function widenClass(cls: string): string {
+  // A negated class already matches more without them.
+  if (/^(?:\\|\[\^)/.test(cls)) return cls;
   return cls.replace(/(-)?([\u0080-\u{10ffff}])(?=(-)?)/gu, (m, before, char, after) => {
     const folded = foldSpelling(char);
     if (folded === char || [...folded].length !== 1) return m;
     return after && !before ? folded + char : m + folded;
   });
 }
-
-/** A matcher for folded paths. */
-const compileFolded = (globs: string[]) =>
-  compile(
-    globs.map((glob) =>
-      glob
-        .split(/(\\[DWSB]|(?<!\\)\[\^?\]?(?:\\.|\[:\w+:\]|[^\]\\])*\])/)
-        .map((part, i) => (i % 2 === 1 ? foldClass(part) : foldSpelling(part)))
-        .join(''),
-    ),
-    true,
-  );
 
 /** Glob syntax that matches what something is not: `!(a)`, `[^a]`, `(?!a)`, `(?<!a)`. */
 const NEGATION = /!\(|\[\^|\(\?<?!/;
@@ -161,7 +160,7 @@ const NEGATION = /!\(|\[\^|\(\?<?!/;
  */
 function includeMatcher(glob: string): Matcher {
   const exact = compile(glob);
-  const folded = NEGATION.test(glob) ? compileFolded([glob]) : undefined;
+  const folded = NEGATION.test(glob) ? foldedGlobs(glob).map((g) => compile(g, true)) : [];
   const base = picomatch.scan(glob).base.split('/').filter(Boolean);
   const foldedBase = foldSpelling(base.join('/'));
   return (path, onDisk = false) => {
@@ -172,7 +171,10 @@ function includeMatcher(glob: string): Matcher {
         p = [...base, ...names.slice(base.length)].join('/');
       }
     }
-    return exact(p) && (folded === undefined || foldedForms(p).every((f) => folded(f)));
+    return (
+      exact(p) &&
+      (folded.length === 0 || foldedForms(p).every((f) => folded.every((match) => match(f))))
+    );
   };
 }
 
@@ -186,7 +188,7 @@ function matcherFor(globs: string[]): Matcher {
     const { include, exclude } = splitGlobSet(globs);
     const includes = include.map(includeMatcher);
     const excluded = compile(exclude);
-    const excludedFolded = compileFolded(exclude);
+    const excludedFolded = compile(exclude.flatMap(foldedGlobs), true);
     m = (p, onDisk) =>
       includes.some((inc) => inc(p, onDisk)) &&
       (exclude.length === 0 || !(excluded(p) || foldedForms(p).some((f) => excludedFolded(f))));

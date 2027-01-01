@@ -196,6 +196,14 @@ describe('scope globs and spelling', () => {
     ['![\u017f-\u0180]ecret/**', 'secret/x.md'],
     ['![\u0170-\u017f]ecret/**', 'secret/x.md'],
     ['![\u0170-\u017f]ecret/**', '\u0179ecret/x.md'],
+    ['![a-\u017f-b]ecret/**', 'SECRET/x.md'],
+    ['![\u00c0-\u00dd-\u00ff]ecret/**', '-ECRET/x.md'],
+    // A folder whose name is in brackets.
+    ['![\u00c9cole]/**', '[E\u0301cole]/x.md'],
+    ['![\u00c9cole]/**', '[\u00e9cole]/x.md'],
+    ['![\u00c9cole] notes/**', '[E\u0301cole] notes/x.md'],
+    // A negation in an allow-list holds for both readings.
+    ['[\u017f]x/!(P)/**', '\u017fx/p/b.md'],
   ])('%s hides %s', (globs, path) => expect(isReadable(read(globs), path)).toBe(false));
 
   it.each([
