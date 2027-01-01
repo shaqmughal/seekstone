@@ -129,6 +129,15 @@ describe.each(tools)('$tool re-checks every file (SHA-673)', ({ run, first, done
     });
   });
 
+  it('a linker deleted in another app stops the write and is not brought back', async () => {
+    await rm(join(vault, 'b.md'));
+    const err = await failure(run());
+    expect(err).toMatchObject({ error: 'hash_conflict', stage: 'write', paths: ['b.md'] });
+    const { 'b.md': _gone, ...rest } = START;
+    expect(await disk()).toEqual(sorted(rest));
+    expect(listWrites(ctx, {}).total).toBe(0);
+  });
+
   it('the note itself changing after the journal commit changes no file', async () => {
     afterCommit(() => save('note.md'));
     await expectNothingWritten(await failure(run()), ['note.md'], { 'note.md': EDIT });
