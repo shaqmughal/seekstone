@@ -73,14 +73,14 @@ export class PartialWriteError extends Error {
  * The hash_conflict error for a multi-file write that stopped because `paths`
  * changed on disk (SHA-673). With nothing written it lists only those. Once
  * some files landed it also says which did and which didn't, and how to undo
- * them, when the journal row was `cut` to match.
+ * them, when the journal row is `undoable`.
  */
 export function filesConflict(
   paths: string[],
   written: string[],
   notWritten: string[],
   seq?: number,
-  cut = false,
+  undoable = false,
 ): Error {
   const base = { error: 'hash_conflict', stage: 'write', paths };
   if (written.length === 0) {
@@ -91,7 +91,7 @@ export function filesConflict(
       }),
     );
   }
-  const undo = !cut ? '' : ` undo_write({ seq: ${seq} }) reverts the written ones.`;
+  const undo = !undoable ? '' : ` undo_write({ seq: ${seq} }) reverts the written ones.`;
   return new PartialWriteError(
     written,
     seq,

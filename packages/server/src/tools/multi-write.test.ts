@@ -243,6 +243,20 @@ describe.each(tools)('$tool re-checks every file (SHA-673)', ({ run, first, done
     expect(err.hint).not.toContain('undo_write');
   });
 
+  it('leaves out the undo hint when retention already dropped the row', async () => {
+    ctx.journal = await Journal.open(vault, { maxBytes: 1e9, maxEntries: 1 });
+    await save('z.md', 'z\n');
+    // Another write commits while this one runs, and the cap keeps one row.
+    const edit = async () => {
+      await appendNote(ctx, { path: 'z.md', content: 'more' });
+      await save('a.md');
+    };
+    const err = await failure(run(onRename(2, edit)));
+    expect(err).toMatchObject({ written: first, notWritten: ['a.md', 'b.md', 'c.md'] });
+    expect(err.hint).not.toContain('undo_write');
+    await expect(undoWrite(ctx, { seq: 1 })).rejects.toThrow('not found');
+  });
+
   it('a linker whose folder became a file is a conflict that writes nothing', async () => {
     await rm(vault, { recursive: true, force: true });
     await setup({ 'note.md': NOTE });
@@ -364,6 +378,29 @@ it.each([true, false])(
     ctx.journal = journal;
   },
 );
+
+it('a partial stop that cannot be audited still says what was written', async () => {
+  ctx.audit = AuditLog.open({ path: join(vault, '.seekstone', 'audit.jsonl'), maxBytes: 1e6 });
+  vi.spyOn(ctx.audit, 'record').mockImplementation(() => {
+    throw new Error('disk full');
+  });
+  const set = ctx.notes.set.bind(ctx.notes);
+  ctx.notes.set = (k, v) => {
+    if (k === 'moved.md') fs.writeFileSync(join(vault, 'b.md'), EDIT);
+    set(k, v);
+    return ctx.notes;
+  };
+  const args = { from: 'note.md', to: 'moved.md' };
+  const res = await dispatch(ctx, 'move_note', args, createLogger({ stderr: () => {} }));
+  const err = JSON.parse((res.content[0]?.text ?? '').replace('Error: ', ''));
+  expect(err).toMatchObject({
+    error: 'audit_failed',
+    conflict: { written: ['note.md', 'moved.md', 'a.md'], notWritten: ['b.md', 'c.md'] },
+  });
+  expect(err.conflict.hint).toContain('undo_write({ seq: 1 })');
+  expect(err.hint).toContain('stopped partway');
+  expect(err.hint).not.toContain('did not run');
+});
 
 it('a move with 50 linkers reads each touched file once in the pre-flight', async () => {
   await rm(vault, { recursive: true, force: true });

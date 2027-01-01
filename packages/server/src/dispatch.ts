@@ -254,15 +254,17 @@ export async function dispatch(
       isError: true,
     };
     if (!isWrite) return failed;
-    return audit(ctx, log, failed, {
+    const partial = err instanceof PartialWriteError ? err : undefined;
+    const rec: AuditRecord = {
       v: 1,
       ts,
       tool: name,
       ...classifyError(message),
       durationMs,
-      ...(err instanceof PartialWriteError ? partialFiles(ctx, err) : {}),
+      ...(partial && partialFiles(ctx, partial)),
       ...pathMeta(meta),
-    });
+    };
+    return audit(ctx, log, failed, rec, partial);
   }
 }
 
@@ -329,9 +331,16 @@ function journalFiles(
 /**
  * Append the record when auditing is on. A failed append turns the (already
  * completed) call into a structured audit_failed error so an unauditable
- * write is never reported as a clean success.
+ * write is never reported as a clean success. For a write that stopped
+ * `partial`ly, the error keeps what was and wasn't written as `conflict`.
  */
-function audit(ctx: ServerContext, log: Logger, result: ToolResult, rec: AuditRecord): ToolResult {
+function audit(
+  ctx: ServerContext,
+  log: Logger,
+  result: ToolResult,
+  rec: AuditRecord,
+  partial?: PartialWriteError,
+): ToolResult {
   if (!ctx.audit) return result;
   try {
     ctx.audit.record(rec);
@@ -339,6 +348,11 @@ function audit(ctx: ServerContext, log: Logger, result: ToolResult, rec: AuditRe
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     log.error('audit write failed', { tool: rec.tool, error: message });
+    const ran = partial
+      ? 'stopped partway, see `conflict`'
+      : rec.outcome === 'ok'
+        ? 'DID complete'
+        : 'did not run';
     return {
       content: [
         {
@@ -347,9 +361,8 @@ function audit(ctx: ServerContext, log: Logger, result: ToolResult, rec: AuditRe
             error: 'audit_failed',
             tool: rec.tool,
             outcome: rec.outcome,
-            hint: `The audit record could not be written (${message}). The vault operation itself ${
-              rec.outcome === 'ok' ? 'DID complete' : 'did not run'
-            }; fix SEEKSTONE_AUDIT_FILE before continuing.`,
+            ...(partial && { conflict: JSON.parse(partial.message) }),
+            hint: `The audit record could not be written (${message}). The vault operation itself ${ran}; fix SEEKSTONE_AUDIT_FILE before continuing.`,
           })}`,
         },
       ],
