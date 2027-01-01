@@ -2,6 +2,7 @@ import { isAbsolute, resolve, sep } from 'node:path';
 import { type AuditFile, type AuditRecord, classifyError } from './audit.js';
 import { PartialWriteError } from './content-hash.js';
 import type { ServerContext } from './context.js';
+import type { JournalEntry } from './journal.js';
 import type { Logger } from './log.js';
 import { AppendNoteInput, appendNote } from './tools/append_note.js';
 import { ContextPackInput, contextPack } from './tools/context_pack.js';
@@ -259,7 +260,7 @@ export async function dispatch(
       tool: name,
       ...classifyError(message),
       durationMs,
-      ...(err instanceof PartialWriteError ? partialFiles(ctx, seqBefore, err.written) : {}),
+      ...(err instanceof PartialWriteError ? partialFiles(ctx, err) : {}),
       ...pathMeta(meta),
     });
   }
@@ -267,17 +268,15 @@ export async function dispatch(
 
 /**
  * What a write that stopped partway did change: the paths, plus seq and hashes
- * from its journal row when the journal is on. The row can still list files
+ * from its own journal row when the journal is on. The row can still list files
  * that weren't written if it couldn't be cut down, so those are left out.
  */
-function partialFiles(
-  ctx: ServerContext,
-  seqBefore: number,
-  written: string[],
-): Record<string, unknown> {
-  const { seq, files } = journalFiles(ctx, seqBefore, {});
-  if (seq === undefined) return { written };
-  return { written, seq, files: files?.filter((f) => written.includes(f.path)) };
+function partialFiles(ctx: ServerContext, err: PartialWriteError): Record<string, unknown> {
+  const { written, seq } = err;
+  const entry = seq === undefined ? undefined : ctx.journal?.get(seq);
+  if (entry === undefined) return { written };
+  const landed = { ...entry, files: entry.files.filter((f) => written.includes(f.path)) };
+  return { written, ...entryFiles(landed) };
 }
 
 /** Append a warning as the final line of a result's text. */
@@ -295,6 +294,18 @@ function pathMeta(meta: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
+/** A journal row as an audit record's `seq` and `files`. */
+function entryFiles(entry: JournalEntry): { seq: number; files: AuditFile[] } {
+  return {
+    seq: entry.seq,
+    files: entry.files.map((f) => ({
+      path: f.path,
+      hashBefore: f.preHash,
+      hashAfter: f.postHash,
+    })),
+  };
+}
+
 /**
  * The hash-pair spine of an ok record: files + seq from the journal entry
  * this call committed; with the journal off, only the after-hash the tool
@@ -307,14 +318,7 @@ function journalFiles(
 ): { seq?: number; files?: AuditFile[] } {
   const entry = ctx.journal?.since(seqBefore).at(-1);
   if (entry !== undefined) {
-    return {
-      seq: entry.seq,
-      files: entry.files.map((f) => ({
-        path: f.path,
-        hashBefore: f.preHash,
-        hashAfter: f.postHash,
-      })),
-    };
+    return entryFiles(entry);
   }
   if (typeof detail.path === 'string' && typeof detail.contentHash === 'string') {
     return { files: [{ path: detail.path, hashAfter: detail.contentHash }] };

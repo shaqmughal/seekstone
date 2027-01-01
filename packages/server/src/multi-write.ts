@@ -57,5 +57,5 @@ export async function stopped(
   notWritten: string[],
 ): Promise<Error> {
   const cut = seq !== undefined && (await ctx.journal?.rewriteEntryFiles(seq, written));
-  return filesConflict(changed, written, notWritten, cut ? seq : undefined);
+  return filesConflict(changed, written, notWritten, seq, cut === true);
 }

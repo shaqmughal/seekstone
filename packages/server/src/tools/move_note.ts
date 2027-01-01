@@ -211,7 +211,11 @@ export async function moveNote(
     deps?.renameRetry,
   );
 
-  const madeDir = await mkdir(dirname(absTo), { recursive: true });
+  const madeDir = await mkdir(dirname(absTo), { recursive: true }).catch(async (err) => {
+    // Nothing has moved, so the journal must not list a move.
+    if (seq !== undefined) await ctx.journal?.voidEntry(seq);
+    throw err;
+  });
   await deps?.beforeRename?.();
   let checking = fromKey;
   try {
@@ -330,7 +334,11 @@ async function entryKey(ctx: ServerContext, abs: string, allow?: '.trash'): Prom
   return found;
 }
 
-/** Remove the folders a stopped move made, `dir` up to `top`. `rmdir` keeps any that has content. */
+/**
+ * Remove the folders a stopped move made, `dir` up to `top`. `rmdir` keeps any
+ * that has content. Another move that is about to use one fails and writes
+ * nothing.
+ */
 async function removeEmptyDirs(dir: string, top: string): Promise<void> {
   try {
     for (let d = dir; d.length >= top.length; d = dirname(d)) await rmdir(d);

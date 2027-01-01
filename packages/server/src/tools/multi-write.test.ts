@@ -11,6 +11,7 @@ import { buildIndex } from '../index/build.js';
 import { HISTORY_DIR, Journal } from '../journal.js';
 import { createLogger } from '../log.js';
 import { PERMISSIVE_POLICY } from '../policy.js';
+import { appendNote } from './append_note.js';
 import { listWrites } from './list_writes.js';
 import { moveNote } from './move_note.js';
 import { renameHeading } from './rename_heading.js';
@@ -226,6 +227,26 @@ describe.each(tools)('$tool re-checks every file (SHA-673)', ({ run, first, done
     expect(await readFile(join(vault, 'b.md'), 'utf8')).toBe(done('b.md'));
   });
 
+  it('leaves out the undo hint when the journal row could not be cut', async () => {
+    vi.spyOn(ctx.journal as Journal, 'rewriteEntryFiles').mockResolvedValue(false);
+    const err = await failure(run(onRename(2, () => save('a.md'))));
+    expect(err).toMatchObject({ written: first, notWritten: ['a.md', 'b.md', 'c.md'] });
+    expect(err.hint).not.toContain('undo_write');
+  });
+
+  it('a linker whose folder became a file is a conflict that writes nothing', async () => {
+    await rm(vault, { recursive: true, force: true });
+    await setup({ 'note.md': NOTE });
+    await mkdir(join(vault, 'd'));
+    await writeFile(join(vault, 'd/b.md'), linkTo('b'), 'utf8');
+    Object.assign(ctx, await buildIndex(vault));
+    await rm(join(vault, 'd'), { recursive: true });
+    await save('d', 'a file now');
+    expect(await failure(run())).toMatchObject({ error: 'hash_conflict', paths: ['d/b.md'] });
+    expect(await disk()).toEqual({ d: 'a file now', 'note.md': NOTE });
+    expect(listWrites(ctx, {}).total).toBe(0);
+  });
+
   it('without a journal a partial stop still reports both sides', async () => {
     ctx.journal = undefined;
     const err = await failure(run(onRename(2, () => save('a.md'))));
@@ -276,6 +297,17 @@ describe('move_note destination (SHA-673)', () => {
   });
 });
 
+it("a file that takes the place of the destination's folder leaves no journal row", async () => {
+  await mkdir(join(vault, 'x'));
+  afterCommit(async () => {
+    await rm(join(vault, 'x'), { recursive: true });
+    await save('x', 'a file now');
+  });
+  await expect(moveNote(ctx, { from: 'note.md', to: 'x/m.md' })).rejects.toThrow();
+  expect(await disk()).toEqual(sorted({ ...START, x: 'a file now' }));
+  expect(listWrites(ctx, {}).total).toBe(0);
+});
+
 it('a move stopped at its own rename leaves no new folder behind', async () => {
   const deps = onRename(1, () => save('note.md'));
   await failure(moveNote(ctx, { from: 'note.md', to: 'x/y/moved.md' }, deps));
@@ -290,9 +322,13 @@ it.each([true, false])(
     if (!on) ctx.journal = undefined;
     ctx.audit = AuditLog.open({ path: log, maxBytes: 1e6 });
     // dispatch takes no seams, so the edit lands through the index update after the move.
+    // Another call journals meanwhile: the record must not name its row.
+    await save('z.md', 'z\n');
+    let other: Promise<unknown> | undefined;
     const { set } = ctx.notes;
     ctx.notes.set = function (k, v) {
       if (k === 'moved.md') fs.writeFileSync(join(vault, 'b.md'), EDIT);
+      if (k === 'moved.md') other = appendNote(ctx, { path: 'z.md', content: 'more' });
       return set.call(this, k, v);
     };
     await dispatch(
@@ -301,6 +337,7 @@ it.each([true, false])(
       { from: 'note.md', to: 'moved.md' },
       createLogger({ stderr: () => {} }),
     );
+    await other;
     const record = JSON.parse((await readFile(log, 'utf8')).trim());
     await rm(log);
     const written = ['note.md', 'moved.md', 'a.md'];

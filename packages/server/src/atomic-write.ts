@@ -101,7 +101,10 @@ export function recheck(absPath: string, expect: string | null): void {
   try {
     actual = readFileSync(absPath, 'utf8');
   } catch (err) {
-    if (!isMissing(err)) throw err;
+    // A parent that became a file means the note is gone, but it doesn't leave
+    // room for a new one: with no file expected, that error stands.
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && !(expect !== null && isMissing(err))) throw err;
     actual = null;
   }
   const same =
