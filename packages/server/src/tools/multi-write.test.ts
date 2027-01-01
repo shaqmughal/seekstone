@@ -321,6 +321,13 @@ it('a move stopped at its own rename leaves no new folder behind', async () => {
   const deps = onRename(1, () => save('note.md'));
   await failure(moveNote(ctx, { from: 'note.md', to: 'x/y/moved.md' }, deps));
   expect(await disk()).toEqual(sorted({ ...START, 'note.md': EDIT }));
+
+  // A folder that was there before the move stays, even when it is empty.
+  await save('note.md', NOTE);
+  await mkdir(join(vault, 'kept'));
+  const again = onRename(1, () => save('note.md'));
+  await failure(moveNote(ctx, { from: 'note.md', to: 'kept/z/moved.md' }, again));
+  expect(await readdir(join(vault, 'kept'))).toEqual([]);
 });
 
 it.each([true, false])(
@@ -334,11 +341,12 @@ it.each([true, false])(
     // Another call journals meanwhile: the record must not name its row.
     await save('z.md', 'z\n');
     let other: Promise<unknown> | undefined;
-    const { set } = ctx.notes;
-    ctx.notes.set = function (k, v) {
+    const set = ctx.notes.set.bind(ctx.notes);
+    ctx.notes.set = (k, v) => {
       if (k === 'moved.md') fs.writeFileSync(join(vault, 'b.md'), EDIT);
       if (k === 'moved.md') other = appendNote(ctx, { path: 'z.md', content: 'more' });
-      return set.call(this, k, v);
+      set(k, v);
+      return ctx.notes;
     };
     await dispatch(
       ctx,

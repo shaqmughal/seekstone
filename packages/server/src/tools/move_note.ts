@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { lstat, mkdir, readFile, rmdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
@@ -211,7 +212,8 @@ export async function moveNote(
     deps?.renameRetry,
   );
 
-  const madeDir = await mkdir(dirname(absTo), { recursive: true }).catch(async (err) => {
+  const newDirs = missingDirs(dirname(absTo));
+  await mkdir(dirname(absTo), { recursive: true }).catch(async (err) => {
     // Nothing has moved, so the journal must not list a move.
     if (seq !== undefined) await ctx.journal?.voidEntry(seq);
     throw err;
@@ -231,7 +233,7 @@ export async function moveNote(
     });
   } catch (err) {
     if (!(err instanceof WriteConflictError)) throw err;
-    if (madeDir !== undefined) await removeEmptyDirs(dirname(absTo), madeDir);
+    await removeEmptyDirs(newDirs);
     throw await stopped(ctx, seq, [checking], [], []);
   }
   const written = [fromKey, toKey];
@@ -335,13 +337,23 @@ async function entryKey(ctx: ServerContext, abs: string, allow?: '.trash'): Prom
 }
 
 /**
- * Remove the folders a stopped move made, `dir` up to `top`. `rmdir` keeps any
+ * The folders `mkdir` will have to make for `dir`, deepest first. Not read from
+ * `mkdir`'s result: comparing that path with ours left the folders on Windows.
+ */
+function missingDirs(dir: string): string[] {
+  const missing: string[] = [];
+  for (let d = dir; !existsSync(d) && dirname(d) !== d; d = dirname(d)) missing.push(d);
+  return missing;
+}
+
+/**
+ * Remove the folders a stopped move made, deepest first. `rmdir` keeps any
  * that has content. Another move that is about to use one fails and writes
  * nothing.
  */
-async function removeEmptyDirs(dir: string, top: string): Promise<void> {
+async function removeEmptyDirs(dirs: string[]): Promise<void> {
   try {
-    for (let d = dir; d.length >= top.length; d = dirname(d)) await rmdir(d);
+    for (const d of dirs) await rmdir(d);
   } catch {
     // Something was saved there meanwhile, or it is already gone.
   }
