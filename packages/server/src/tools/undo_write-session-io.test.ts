@@ -10,7 +10,7 @@ import { diskSpelling } from '../spelling.js';
 import { crossesLink } from '../symlinks.js';
 import { createNote } from './create_note.js';
 import { deleteNote } from './delete_note.js';
-import { undoSession } from './undo_write.js';
+import { undoSession, undoWrite } from './undo_write.js';
 
 // A session preview looks at every path of the session, so a disk lookup per
 // path adds up. This counts them, whatever the speed of the machine.
@@ -31,7 +31,10 @@ beforeEach(async () => {
   ctx = { vaultRoot: vault, ...(await buildIndex(vault)), policy: PERMISSIVE_POLICY, journal };
   for (let i = 0; i < 5; i++) await createNote(ctx, { path: `P/${i}.md`, content: 'x' });
 });
-afterEach(() => rm(vault, { recursive: true, force: true }));
+afterEach(async () => {
+  vi.mocked(diskSpelling).mockReset();
+  await rm(vault, { recursive: true, force: true });
+});
 
 async function preview() {
   vi.mocked(crossesLink).mockClear();
@@ -42,16 +45,26 @@ async function preview() {
   return { plan, lookups };
 }
 
-it.each([
-  ['no scope', {}],
-  ['a read scope', { SEEKSTONE_READ_PATHS: '!Secret/**' }],
-  ['a write scope', { SEEKSTONE_WRITE_PATHS: 'P/**' }],
-])('looks up no indexed note on disk with %s', async (_, env) => {
-  ctx.policy = parseWritePolicy(env);
+it('looks up no indexed note on disk without a scope', async () => {
   const { plan, lookups } = await preview();
   expect(plan.restore).toHaveLength(5);
   expect(lookups).toBe(0);
 });
+
+it.each([{ SEEKSTONE_READ_PATHS: '{P,x}/**' }, { SEEKSTONE_WRITE_PATHS: '{P,x}/**' }])(
+  'checks the spelling on disk with %o',
+  async (env) => {
+    ctx.policy = parseWritePolicy(env);
+    expect((await preview()).plan.restore).toHaveLength(5);
+    // The index can hold `P/0.md` for a folder stored as `p`, which these globs
+    // leave out. Undo refuses it, so the preview must not promise it.
+    vi.mocked(diskSpelling).mockImplementation((_, abs) => `p/${abs.slice(-4)}`);
+    const { plan } = await preview();
+    expect(plan.restore).toEqual([]);
+    expect(plan.skipped.every((s) => s.reason === 'out_of_scope')).toBe(true);
+    await expect(undoWrite(ctx, {})).rejects.toThrow('Write not permitted');
+  },
+);
 
 it('still looks up a note that is gone', async () => {
   await deleteNote(ctx, { path: 'P/0.md' });

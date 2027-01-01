@@ -271,6 +271,7 @@ export async function undoSession(
   // One journaled as absolute before the vault moved is outside it now; an error
   // here could name a hidden note, so it is planned as unwritable instead.
   const norm = (p: string) => vaultRelative(ctx.vaultRoot, resolve(ctx.vaultRoot, p));
+  const scoped = ctx.policy.readGlobs !== undefined || ctx.policy.writeGlobs !== undefined;
   const inVault = (p: string) => p !== '..' && !p.startsWith('../') && !isAbsolute(p);
   const entries = all
     .filter((e) => e.session === id)
@@ -311,11 +312,12 @@ export async function undoSession(
     blocked: (p) => blocked.has(p),
     visible,
     // What undoing the write would check, so the plan never promises a refused restore.
-    // An indexed note is stored under that name and crosses no link (see
-    // resolveVaultPath), so it skips the disk lookups, which are slow on Windows.
+    // An indexed note crosses no link (see resolveVaultPath), so without a scope
+    // it skips the disk lookups, which are slow on Windows. A scope needs them:
+    // the index may spell a folder as the glob does, not as the disk does.
     writable: (p) =>
       inVault(p) &&
-      (ctx.notes.has(p) && !hasDotSegment(p)
+      (!scoped && ctx.notes.has(p) && !hasDotSegment(p)
         ? isWritable(ctx.policy, p)
         : canWrite(ctx.policy, p, ctx.vaultRoot, '.trash')),
   });
