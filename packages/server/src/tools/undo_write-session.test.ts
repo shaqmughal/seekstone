@@ -160,19 +160,13 @@ it('keeps a 50-write preview to 4 KB with a p95 of 20 ms or less', async () => {
   const text = (await undo({ session: 'current', dryRun: true }))?.text ?? '';
   expect(JSON.parse(text).restore).toHaveLength(50);
   expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(4096);
-  // Best of three: other tests share the machine and can stall one measurement.
-  // A preview that is always too slow still fails all three.
-  const p95s: number[] = [];
-  while (p95s.length < 3 && !p95s.some((ms) => ms <= 20)) {
-    const times: number[] = [];
-    for (let i = 0; i < 40; i++) {
-      const start = performance.now();
-      await undo({ session: 'current', dryRun: true });
-      times.push(performance.now() - start);
-    }
-    p95s.push(times.sort((a, b) => a - b)[37] as number);
+  const times: number[] = [];
+  for (let i = 0; i < 40; i++) {
+    const start = performance.now();
+    await undo({ session: 'current', dryRun: true });
+    times.push(performance.now() - start);
   }
-  expect(Math.min(...p95s), `p95 of each try: ${p95s.join(', ')} ms`).toBeLessThanOrEqual(20);
+  expect(times.sort((a, b) => a - b)[37]).toBeLessThanOrEqual(20);
 });
 
 it('reports a session the history cap trimmed as not undoable, with the reason', async () => {
