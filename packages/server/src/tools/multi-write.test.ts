@@ -353,6 +353,7 @@ it.each([true, false])(
     ctx.audit = AuditLog.open({ path: log, maxBytes: 1e6 });
     // dispatch takes no seams, so the edit lands through the index update after the move.
     // Another call journals meanwhile: the record must not name its row.
+    // A stray `seq` argument must not stand in for the journal's either.
     await save('z.md', 'z\n');
     let other: Promise<unknown> | undefined;
     const set = ctx.notes.set.bind(ctx.notes);
@@ -365,7 +366,7 @@ it.each([true, false])(
     await dispatch(
       ctx,
       'move_note',
-      { from: 'note.md', to: 'moved.md' },
+      { from: 'note.md', to: 'moved.md', seq: 999 },
       createLogger({ stderr: () => {} }),
     );
     await other;

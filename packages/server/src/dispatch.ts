@@ -261,8 +261,9 @@ export async function dispatch(
       tool: name,
       ...classifyError(message),
       durationMs,
-      ...(partial && partialFiles(ctx, partial)),
       ...pathMeta(meta),
+      // After pathMeta: a partial record's seq comes only from the journal.
+      ...(partial && { seq: undefined, ...partialFiles(ctx, partial) }),
     };
     return audit(ctx, log, failed, rec, partial);
   }
