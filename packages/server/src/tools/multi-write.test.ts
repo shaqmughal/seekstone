@@ -1,12 +1,15 @@
 import * as fs from 'node:fs';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AtomicWriteDeps } from '../atomic-write.js';
+import { AuditLog } from '../audit.js';
 import type { ServerContext } from '../context.js';
+import { dispatch } from '../dispatch.js';
 import { buildIndex } from '../index/build.js';
 import { HISTORY_DIR, Journal } from '../journal.js';
+import { createLogger } from '../log.js';
 import { PERMISSIVE_POLICY } from '../policy.js';
 import { listWrites } from './list_writes.js';
 import { moveNote } from './move_note.js';
@@ -109,7 +112,7 @@ describe.each(tools)('$tool re-checks every file (SHA-673)', ({ run, first, done
       error: 'hash_conflict',
       stage: 'write',
       paths,
-      hint: 'These notes changed on disk while this write was in progress, and nothing was written. Re-read them and retry.',
+      hint: 'These notes changed on disk while this write was in progress, and nothing was written. Re-read them, wait a moment for the index to catch up, and retry.',
     });
     expect(await disk()).toEqual(sorted({ ...START, ...edits }));
     expect(listWrites(ctx, {}).total).toBe(0);
@@ -182,6 +185,47 @@ describe.each(tools)('$tool re-checks every file (SHA-673)', ({ run, first, done
     },
   );
 
+  it('a linker whose folder is renamed partway is a conflict, and undo still works', async () => {
+    await rm(vault, { recursive: true, force: true });
+    await setup({ 'note.md': NOTE, 'a.md': linkTo('a') });
+    await mkdir(join(vault, 'd'));
+    await writeFile(join(vault, 'd/b.md'), linkTo('b'), 'utf8');
+    Object.assign(ctx, await buildIndex(vault));
+    // Renames: the note, then a.md. The folder goes while a.md is written.
+    const moved = () => rename(join(vault, 'd'), join(vault, 'e'));
+    const err = await failure(run(onRename(2, moved)));
+    expect(err).toMatchObject({
+      error: 'hash_conflict',
+      paths: ['d/b.md'],
+      written: [...first, 'a.md'],
+      notWritten: ['d/b.md'],
+    });
+    await undoWrite(ctx, { seq: 1 });
+    expect(await readFile(join(vault, 'note.md'), 'utf8')).toBe(NOTE);
+    expect(await readFile(join(vault, 'a.md'), 'utf8')).toBe(linkTo('a'));
+    expect(await readFile(join(vault, 'e/b.md'), 'utf8')).toBe(linkTo('b'));
+  });
+
+  it('the pre-flight waits out a Windows lock', async () => {
+    const real = vi.mocked(fs.readFileSync).getMockImplementation();
+    const { readFileSync } = await vi.importActual<typeof fs>('node:fs');
+    let locked = 2;
+    vi.mocked(fs.readFileSync).mockImplementation(((path: string, opts: 'utf8') => {
+      if (String(path).endsWith('b.md') && locked-- > 0)
+        throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+      return readFileSync(path, opts);
+    }) as typeof fs.readFileSync);
+    const waits: number[] = [];
+    try {
+      const sleep = async (ms: number) => void waits.push(ms);
+      await run({ renameRetry: { platform: 'win32', sleep } });
+    } finally {
+      vi.mocked(fs.readFileSync).mockImplementation(real ?? readFileSync);
+    }
+    expect(waits).toEqual([10, 20]);
+    expect(await readFile(join(vault, 'b.md'), 'utf8')).toBe(done('b.md'));
+  });
+
   it('without a journal a partial stop still reports both sides', async () => {
     ctx.journal = undefined;
     const err = await failure(run(onRename(2, () => save('a.md'))));
@@ -231,6 +275,41 @@ describe('move_note destination (SHA-673)', () => {
     expect(await disk()).toEqual(sorted({ ...START, 'dst.md': EDIT }));
   });
 });
+
+it('a move stopped at its own rename leaves no new folder behind', async () => {
+  const deps = onRename(1, () => save('note.md'));
+  await failure(moveNote(ctx, { from: 'note.md', to: 'x/y/moved.md' }, deps));
+  expect(await disk()).toEqual(sorted({ ...START, 'note.md': EDIT }));
+});
+
+it.each([true, false])(
+  'the audit record of a partial stop names what was written (journal: %s)',
+  async (on) => {
+    const log = join(vault, '..', `${vault.split(/[\\\\/]/).pop()}-audit.jsonl`);
+    const journal = ctx.journal as Journal;
+    if (!on) ctx.journal = undefined;
+    ctx.audit = AuditLog.open({ path: log, maxBytes: 1e6 });
+    // dispatch takes no seams, so the edit lands through the index update after the move.
+    const { set } = ctx.notes;
+    ctx.notes.set = function (k, v) {
+      if (k === 'moved.md') fs.writeFileSync(join(vault, 'b.md'), EDIT);
+      return set.call(this, k, v);
+    };
+    await dispatch(
+      ctx,
+      'move_note',
+      { from: 'note.md', to: 'moved.md' },
+      createLogger({ stderr: () => {} }),
+    );
+    const record = JSON.parse((await readFile(log, 'utf8')).trim());
+    await rm(log);
+    const written = ['note.md', 'moved.md', 'a.md'];
+    expect(record).toMatchObject({ outcome: 'hash_conflict', written, from: 'note.md' });
+    expect(record.seq).toBe(on ? 1 : undefined);
+    expect(record.files?.map((f: { path: string }) => f.path)).toEqual(on ? written : undefined);
+    ctx.journal = journal;
+  },
+);
 
 it('a move with 50 linkers reads each touched file once in the pre-flight', async () => {
   await rm(vault, { recursive: true, force: true });

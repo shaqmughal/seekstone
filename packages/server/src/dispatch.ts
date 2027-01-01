@@ -1,5 +1,6 @@
 import { isAbsolute, resolve, sep } from 'node:path';
 import { type AuditFile, type AuditRecord, classifyError } from './audit.js';
+import { PartialWriteError } from './content-hash.js';
 import type { ServerContext } from './context.js';
 import type { Logger } from './log.js';
 import { AppendNoteInput, appendNote } from './tools/append_note.js';
@@ -258,9 +259,25 @@ export async function dispatch(
       tool: name,
       ...classifyError(message),
       durationMs,
+      ...(err instanceof PartialWriteError ? partialFiles(ctx, seqBefore, err.written) : {}),
       ...pathMeta(meta),
     });
   }
+}
+
+/**
+ * What a write that stopped partway did change: the paths, plus seq and hashes
+ * from its journal row when the journal is on. The row can still list files
+ * that weren't written if it couldn't be cut down, so those are left out.
+ */
+function partialFiles(
+  ctx: ServerContext,
+  seqBefore: number,
+  written: string[],
+): Record<string, unknown> {
+  const { seq, files } = journalFiles(ctx, seqBefore, {});
+  if (seq === undefined) return { written };
+  return { written, seq, files: files?.filter((f) => written.includes(f.path)) };
 }
 
 /** Append a warning as the final line of a result's text. */

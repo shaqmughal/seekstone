@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rmdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import {
@@ -201,12 +201,17 @@ export async function moveNote(
   const ends: PlannedFile[] = [{ key: fromKey, abs: absFrom, expect: raw }];
   if (!sameFile) ends.push({ key: toKey, abs: dest, expect: existingAtTo });
   const linked = rewrites.filter((r) => r.count > 0);
-  await preflight(ctx, seq, [
-    ...ends,
-    ...linked.map((r) => ({ key: r.path, abs: join(ctx.vaultRoot, r.path), expect: r.pre })),
-  ]);
+  await preflight(
+    ctx,
+    seq,
+    [
+      ...ends,
+      ...linked.map((r) => ({ key: r.path, abs: join(ctx.vaultRoot, r.path), expect: r.pre })),
+    ],
+    deps?.renameRetry,
+  );
 
-  await mkdir(dirname(absTo), { recursive: true });
+  const madeDir = await mkdir(dirname(absTo), { recursive: true });
   await deps?.beforeRename?.();
   let checking = fromKey;
   try {
@@ -222,6 +227,7 @@ export async function moveNote(
     });
   } catch (err) {
     if (!(err instanceof WriteConflictError)) throw err;
+    if (madeDir !== undefined) await removeEmptyDirs(dirname(absTo), madeDir);
     throw await stopped(ctx, seq, [checking], [], []);
   }
   const written = [fromKey, toKey];
@@ -322,6 +328,15 @@ async function entryKey(ctx: ServerContext, abs: string, allow?: '.trash'): Prom
   if (a.ino !== b.ino || a.dev !== b.dev)
     throw new Error(`${key} and ${found} are different files`);
   return found;
+}
+
+/** Remove the folders a stopped move made, `dir` up to `top`. `rmdir` keeps any that has content. */
+async function removeEmptyDirs(dir: string, top: string): Promise<void> {
+  try {
+    for (let d = dir; d.length >= top.length; d = dirname(d)) await rmdir(d);
+  } catch {
+    // Something was saved there meanwhile, or it is already gone.
+  }
 }
 
 /** A move onto the note's own name: nothing changes on disk or in the index. */

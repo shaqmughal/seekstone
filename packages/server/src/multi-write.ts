@@ -1,4 +1,4 @@
-import { recheck, retryLocked, WriteConflictError } from './atomic-write.js';
+import { type AtomicWriteDeps, recheck, retryLocked, WriteConflictError } from './atomic-write.js';
 import { filesConflict } from './content-hash.js';
 import type { ServerContext } from './context.js';
 
@@ -25,12 +25,13 @@ export async function preflight(
   ctx: ServerContext,
   seq: number | undefined,
   files: PlannedFile[],
+  retry?: AtomicWriteDeps['renameRetry'],
 ): Promise<void> {
   const changed: string[] = [];
   try {
     for (const { key, abs, expect } of files) {
       try {
-        await retryLocked(() => recheck(abs, expect));
+        await retryLocked(() => recheck(abs, expect), retry);
       } catch (err) {
         if (!(err instanceof WriteConflictError)) throw err;
         changed.push(key);
@@ -55,6 +56,6 @@ export async function stopped(
   written: string[],
   notWritten: string[],
 ): Promise<Error> {
-  if (seq !== undefined) await ctx.journal?.rewriteEntryFiles(seq, written);
-  return filesConflict(changed, written, notWritten, seq);
+  const cut = seq !== undefined && (await ctx.journal?.rewriteEntryFiles(seq, written));
+  return filesConflict(changed, written, notWritten, cut ? seq : undefined);
 }

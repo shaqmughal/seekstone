@@ -1061,9 +1061,9 @@ export class Journal {
    * Cut row `seq` down to the files in `landed`, for a multi-file write that
    * stopped partway (SHA-673), so undoing it reverts exactly what was written.
    * With none, the row becomes a void row. Same rewrite, clean-up and failure
-   * handling as `voidEntry`.
+   * handling as `voidEntry`. Returns false when the row couldn't be rewritten.
    */
-  async rewriteEntryFiles(seq: number, landed: string[]): Promise<void> {
+  async rewriteEntryFiles(seq: number, landed: string[]): Promise<boolean> {
     try {
       await this.enqueue(() =>
         this.withLock(async () => {
@@ -1088,6 +1088,7 @@ export class Journal {
           await this.dropOrphanBlobs(row);
         }),
       );
+      return true;
     } catch (err) {
       this.manifestIno = -1;
       const what =
@@ -1098,6 +1099,7 @@ export class Journal {
         seq,
         error: String(err),
       });
+      return false;
     }
   }
 

@@ -236,17 +236,18 @@ bring it back.
 `move_note` and `rename_heading` change several files, so they check in two
 steps (SHA-673), with or without `prevHash`. After the journal commit and
 before any file changes, they read every file they are about to touch and
-compare it with what the write is based on: the note, `move_note`'s
-destination (or that nothing is there), and each linking note whose links
-change. A link rewrite is based on the index's copy of the linking note, so
-this also catches a note the file watcher hasn't re-read yet, and one that
-was deleted. If anything differs, no file changes and the call fails with
-`hash_conflict`, `stage: "write"` and `paths`, which lists every changed
-file. The call works again once the watcher has read those files. Then each
-file is checked again right before its own rename. If one changed by then, the
-write stops there: files already written stay written, and the error adds
-`written` and `notWritten`. Notes in `notWritten` still have their old links.
-`undo_write` on that entry reverts the written files (§9). The window left is
+compare it with what the write is based on: the note, `move_note`'s destination
+(or that nothing is there), and each linking note whose links change. A link
+rewrite is based on the index's copy of the linking note, so this also catches
+a note the file watcher hasn't re-read yet, and one that was deleted. If
+anything differs, no file changes and the call fails with `hash_conflict`,
+`stage: "write"` and `paths`, which lists every changed file. The call works
+again once the watcher has read those files. Then each file is checked again
+right before its own rename. If one changed by then, the write stops there,
+also when its whole folder was renamed or deleted: files already written stay
+written, and the error adds `written` and `notWritten`. Notes in `notWritten`
+still have their old links. `undo_write` on that entry reverts the written
+files (§9), and the audit record lists them as `written`. The window left is
 one read-and-compare per file, as for `append_note`.
 
 - Enforced by: [`content-hash.ts`](../packages/server/src/content-hash.ts),

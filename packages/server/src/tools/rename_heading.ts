@@ -208,10 +208,15 @@ export async function renameHeading(
     seq = (await txn.commit()).seq;
   }
 
-  await preflight(ctx, seq, [
-    { key: input.path, abs: absPath, expect: raw },
-    ...rewrites.map((r) => ({ key: r.path, abs: join(ctx.vaultRoot, r.path), expect: r.pre })),
-  ]);
+  await preflight(
+    ctx,
+    seq,
+    [
+      { key: input.path, abs: absPath, expect: raw },
+      ...rewrites.map((r) => ({ key: r.path, abs: join(ctx.vaultRoot, r.path), expect: r.pre })),
+    ],
+    deps?.renameRetry,
+  );
 
   const originalFmRegion = raw.slice(0, fm.bodyStart);
   try {

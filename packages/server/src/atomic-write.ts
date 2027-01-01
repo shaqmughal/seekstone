@@ -65,7 +65,11 @@ export async function atomicWrite(
 ): Promise<void> {
   const tmpPath = tempPathFor(absPath);
   // A failed open created nothing, so it has nothing to clean up.
-  const fh = await openFn(tmpPath, 'wx');
+  const fh = await openFn(tmpPath, 'wx').catch((err: NodeJS.ErrnoException) => {
+    // The note's folder is gone, so the note is too: a conflict (SHA-673).
+    if (typeof expect === 'string' && isMissing(err)) recheck(absPath, expect);
+    throw err;
+  });
   try {
     try {
       await fh.writeFile(content, 'utf8');
@@ -97,7 +101,7 @@ export function recheck(absPath: string, expect: string | null): void {
   try {
     actual = readFileSync(absPath, 'utf8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    if (!isMissing(err)) throw err;
     actual = null;
   }
   const same =
@@ -106,6 +110,12 @@ export function recheck(absPath: string, expect: string | null): void {
       : actual.length === expect.length && actual === expect;
   if (same) return;
   throw new WriteConflictError(absPath, actual === null ? null : contentHash(actual));
+}
+
+/** No file at a path: nothing there, or a parent that is no longer a folder. */
+function isMissing(err: unknown): boolean {
+  const { code } = err as NodeJS.ErrnoException;
+  return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
 /** Longest file name, in bytes, that ext4, APFS and NTFS all accept. */
